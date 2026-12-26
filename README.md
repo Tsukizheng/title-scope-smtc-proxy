@@ -1,6 +1,6 @@
 # TitleScope for Windows Apple Music（SMTC 原地区标题增强）
 
-将 Android 版 AM++ (https://github.com/Zennmn/AM-plus-plus)) 的**原地区歌曲名/艺人名修正策略**移植到 Windows 版 Apple Music。
+将适用于 Android 端 Apple Music 的增强模块 [AM++](https://github.com/Zennmn/AM-plus-plus) 及[原地区标题增强插件](https://github.com/Tsukizheng/title-scope-plugin)的**原地区歌曲名/艺人名修正策略**移植到 Windows 版 Apple Music 的 SMTC 输出,从而使 [Lyricify Fusion](https://github.com/WXRIW/Lyricify-App) / [LyricsBlossom](https://github.com/Eplorr/LyricsBlossom) / [BetterLyrics](https://github.com/jayfunc/BetterLyrics) 等基于 SMTC 监听的歌词软件获得正确的歌名和艺人名。
 
 本仓库提供两种使用方案：
 
@@ -37,4 +37,4 @@ dotnet publish src\TitleScope.SmtcProxy\TitleScope.SmtcProxy.csproj `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -o publish\win-x64
 ```
-* 在 SMTC 监听软件（如Lyricify, LyricsBlossom）中选择监听 `TitleScopeSmtcProxy.exe`。
+* 打开应用后,在 SMTC 监听软件中选择监听 `TitleScopeSmtcProxy.exe`。
