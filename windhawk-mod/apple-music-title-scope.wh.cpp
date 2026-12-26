@@ -1,7 +1,7 @@
 // ==WindhawkMod==
 // @id              apple-music-title-scope
 // @name            Apple Music 原地区标题增强 (SMTC)
-// @description     原地修正 Windows 版 Apple Music 输出到 SMTC 的歌曲名、艺人名与专辑名，完美保留原生封面与时间轴（兼容 Lyricify 等歌词软件的 Apple Music 专属优化）
+// @description     原地修正 Windows 版 Apple Music 输出到 SMTC 的歌曲名、艺人名与专辑名，保留原生封面与时间轴
 // @version         1.0.0
 // @author          Tsukizheng
 // @github          https://github.com/Tsukizheng/title-scope-smtc-proxy
@@ -14,14 +14,14 @@
 /*
 # Apple Music 原地区标题增强 (SMTC 原地改写版)
 
-本 Mod 将 Android 版 AM++ 插件 [title-scope-plugin](https://github.com/Tsukizheng/title-scope-plugin)
+本 Mod 将 Android 版 AM++ (https://github.com/Zennmn/AM-plus-plus)
 的核心原地区修正策略移植到 Windows，直接在 `AppleMusic.exe` 进程内 Hook WinRT
 `ISystemMediaTransportControlsDisplayUpdater::Update`，**原地改写** Apple Music 自己发出的 SMTC 元数据。
 
 ## 为什么选择原地改写？
-- **100% 保留 Apple Music 原生 `SourceAppUserModelId`**：Lyricify、AMLL 等歌词软件针对桌面端 Apple Music 的时间戳补偿与专属优化全部自动生效。
-- **100% 保留原生封面与时间轴**：完全不触碰 `Thumbnail` 与 `TimelineProperties`，切歌封面与进度同步零延迟、无残留。
-- **零重复会话**：系统控制中心、锁屏、蓝牙设备、歌词软件全部无感生效，不会多出第二个媒体卡片。
+- **保留 Apple Music 原生 `SourceAppUserModelId`**：Lyricify、LyricsBlossom 等歌词软件针对桌面端 Apple Music 的时间戳补偿与专属优化全部自动生效。
+- **保留原生封面与时间轴**：完全不触碰 `Thumbnail` 与 `TimelineProperties`，切歌封面与进度同步零延迟、无残留。
+- **无重复会话**：系统控制中心、锁屏、蓝牙设备、歌词软件全部无感生效，不会多出第二个媒体卡片。
 
 ## 使用方式
 1. 安装 [Windhawk](https://windhawk.net/)。
