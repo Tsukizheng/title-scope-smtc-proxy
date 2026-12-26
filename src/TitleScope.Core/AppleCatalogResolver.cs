@@ -174,17 +174,32 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
                 .ConfigureAwait(false);
 
             // If international track ID is missing in the original storefront or fell back to pure Latin
-            // for a Japanese Han title (e.g. Ghibli soundtracks), retry via ISRC filter in the original storefront.
+            // for a Japanese Han title (e.g. Ghibli soundtracks), retry via ISRC filter with multi-release disambiguation.
             if (!string.IsNullOrWhiteSpace(accountSong.Isrc)
                 && (result is null
                     || ScopeConfig.IsSuspiciousJapaneseLatinFallback(targetLanguage, result.Title, accountSong.Title)))
             {
-                var byIsrc = await TryFetchWebCatalogByIsrcAsync(targetStorefront, accountSong.Isrc, targetLanguage, cancellationToken)
+                var isrcCandidates = await TryFetchWebCatalogByIsrcAsync(targetStorefront, accountSong.Isrc, targetLanguage, cancellationToken)
                     .ConfigureAwait(false);
-                if (byIsrc is not null
-                    && !ScopeConfig.IsSuspiciousJapaneseLatinFallback(targetLanguage, byIsrc.Title, accountSong.Title))
+                var byIsrc = DisambiguateIsrcCandidates(accountSong, targetLanguage, isrcCandidates);
+                if (byIsrc is not null)
                 {
+                    Log($"[Catalog] ISRC 多版本消歧命中 ({isrcCandidates.Count} 条候选): \"{byIsrc.Title}\" - \"{byIsrc.Artist}\" [{byIsrc.AlbumTitle}]");
                     result = byIsrc;
+                }
+            }
+
+            // AM++ v1.7.6-beta global fallback: if original storefront 404s (e.g. overseas-only edition),
+            // query the "us" storefront with ?l={targetLanguage} which often carries localized original metadata.
+            if (result is null && !string.Equals(targetStorefront, "us", StringComparison.OrdinalIgnoreCase))
+            {
+                var usLocalized = await TryFetchWebCatalogByIdAsync("us", accountSong.TrackId, targetLanguage, cancellationToken)
+                    .ConfigureAwait(false);
+                if (usLocalized is not null
+                    && !ScopeConfig.IsSuspiciousJapaneseLatinFallback(targetLanguage, usLocalized.Title, accountSong.Title))
+                {
+                    Log($"[Catalog] US 全球兜底命中 (l={targetLanguage}): \"{usLocalized.Title}\" - \"{usLocalized.Artist}\"");
+                    result = usLocalized;
                 }
             }
         }
@@ -196,7 +211,7 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
         }
 
         // Regional catalog IDs sometimes differ between storefronts (e.g. US vs JP editions of the same EP).
-        // If both ID and ISRC lookup returned nothing, search the target storefront directly and match by duration.
+        // If ID, ISRC, and US global fallback returned nothing, search the target storefront directly and match by duration.
         if (result is null && !string.IsNullOrWhiteSpace(accountSong.Title))
         {
             var searchTerm = string.IsNullOrWhiteSpace(accountSong.Artist)
@@ -425,7 +440,7 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
         return await FetchWebCatalogSingleSongAsync(url, token, cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<CatalogSongInfo?> TryFetchWebCatalogByIsrcAsync(
+    private async Task<List<CatalogSongInfo>> TryFetchWebCatalogByIsrcAsync(
         string storefront,
         string isrc,
         string? language,
@@ -434,7 +449,7 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
         var token = await GetPublicWebTokenAsync(cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(token))
         {
-            return null;
+            return [];
         }
 
         var url = $"https://amp-api.music.apple.com/v1/catalog/{Uri.EscapeDataString(storefront)}/songs?filter[isrc]={Uri.EscapeDataString(isrc)}";
@@ -443,10 +458,19 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
             url += $"&l={Uri.EscapeDataString(language)}";
         }
 
-        return await FetchWebCatalogSingleSongAsync(url, token, cancellationToken).ConfigureAwait(false);
+        return await FetchWebCatalogSongsAsync(url, token, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<CatalogSongInfo?> FetchWebCatalogSingleSongAsync(
+        string url,
+        string token,
+        CancellationToken cancellationToken)
+    {
+        var list = await FetchWebCatalogSongsAsync(url, token, cancellationToken).ConfigureAwait(false);
+        return list.FirstOrDefault();
+    }
+
+    private async Task<List<CatalogSongInfo>> FetchWebCatalogSongsAsync(
         string url,
         string token,
         CancellationToken cancellationToken)
@@ -467,7 +491,7 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
                     _tokenExpiresAt = DateTimeOffset.MinValue;
                 }
 
-                return null;
+                return [];
             }
 
             await using var stream = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
@@ -477,16 +501,119 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
                 || data.ValueKind != JsonValueKind.Array
                 || data.GetArrayLength() == 0)
             {
-                return null;
+                return [];
             }
 
-            return ParseWebCatalogSong(data[0]);
+            var list = new List<CatalogSongInfo>();
+            foreach (var item in data.EnumerateArray())
+            {
+                var parsed = ParseWebCatalogSong(item);
+                if (parsed is not null)
+                {
+                    list.Add(parsed);
+                }
+            }
+
+            return list;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             Log($"[Catalog] Web Catalog 请求异常: {ex.Message}");
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// Disambiguates multiple regional releases returned by filter[isrc] using album match,
+    /// relaxed 15s duration tolerance, and native script quality (ported from AM++ v1.7.6-beta).
+    /// </summary>
+    public static CatalogSongInfo? DisambiguateIsrcCandidates(
+        CatalogSongInfo accountSong,
+        string targetLanguage,
+        IReadOnlyList<CatalogSongInfo> candidates)
+    {
+        if (candidates.Count == 0)
+        {
             return null;
         }
+
+        var normAccountAlbum = NormalizeComparable(StripAlbumReleaseSuffix(accountSong.AlbumTitle));
+        var targetMs = accountSong.TrackTimeMillis;
+
+        CatalogSongInfo? best = null;
+        var bestScore = int.MinValue;
+
+        foreach (var cand in candidates)
+        {
+            if (ScopeConfig.IsSuspiciousJapaneseLatinFallback(targetLanguage, cand.Title, accountSong.Title))
+            {
+                continue;
+            }
+
+            var score = 0;
+
+            if (!string.IsNullOrWhiteSpace(accountSong.TrackId)
+                && string.Equals(accountSong.TrackId, cand.TrackId, StringComparison.Ordinal))
+            {
+                score += 80;
+            }
+
+            var candAlbum = NormalizeComparable(StripAlbumReleaseSuffix(cand.AlbumTitle));
+            if (normAccountAlbum.Length > 0 && candAlbum.Length > 0)
+            {
+                if (candAlbum == normAccountAlbum)
+                {
+                    score += 45;
+                }
+                else if (candAlbum.Contains(normAccountAlbum, StringComparison.Ordinal)
+                         || normAccountAlbum.Contains(candAlbum, StringComparison.Ordinal))
+                {
+                    score += 22;
+                }
+            }
+
+            if (targetMs.HasValue && cand.TrackTimeMillis.HasValue)
+            {
+                var diffMs = Math.Abs(targetMs.Value - cand.TrackTimeMillis.Value);
+                if (diffMs <= 2500)
+                {
+                    score += 30;
+                }
+                else if (diffMs <= 8000)
+                {
+                    score += 18;
+                }
+                else if (diffMs <= 15000)
+                {
+                    // Relaxed 15s ISRC duration tolerance (AM++ v1.7.6-beta).
+                    score += 8;
+                }
+                else
+                {
+                    score -= 25;
+                }
+            }
+
+            if (ScopeConfig.IsJapaneseLanguage(targetLanguage))
+            {
+                if (ScopeConfig.ContainsKana(cand.Title) || ScopeConfig.ContainsKana(cand.Artist))
+                {
+                    score += 20;
+                }
+                else if (ScopeConfig.ContainsHan(cand.Title) || ScopeConfig.ContainsHan(cand.Artist))
+                {
+                    score += 10;
+                }
+            }
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = cand;
+            }
+        }
+
+        return best;
     }
 
     private static CatalogSongInfo? ParseWebCatalogSong(JsonElement item)

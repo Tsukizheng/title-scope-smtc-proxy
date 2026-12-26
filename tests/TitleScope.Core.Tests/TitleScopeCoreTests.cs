@@ -267,6 +267,64 @@ public sealed class TitleScopeCoreTests
     }
 
     [Fact]
+    public void ScopeConfig_DetectsConflictingRegionalEvidence_AndExpandedGenres()
+    {
+        var cfg = ScopeConfig.Defaults();
+        Assert.True(ScopeConfig.HasConflictingRegionalEvidence(["J-Pop"], ["KRABC2400001"]));
+        Assert.True(ScopeConfig.HasConflictingRegionalEvidence(["Latin Pop"], ["USABC2400001"]));
+        Assert.True(ScopeConfig.HasConflictingRegionalEvidence(["Britpop"], ["GBABC2400001"]));
+        Assert.False(ScopeConfig.HasConflictingRegionalEvidence(["J-Rock", "アニメ"], ["JPPO02000001"]));
+
+        Assert.Null(cfg.InferOriginalLanguage(["J-Pop"], ["KRABC2400001"]));
+        Assert.Null(cfg.InferOriginalLanguage(["Latin Pop"], ["USABC2400001"]));
+        Assert.Equal("ja-JP", cfg.InferOriginalLanguage(["J-Rock"], null));
+        Assert.Equal("ja-JP", cfg.InferOriginalLanguage(["歌謡曲"], null));
+    }
+
+    [Fact]
+    public void DisambiguateIsrcCandidates_PrefersMatchingAlbumAndNativeScriptWithin15s()
+    {
+        var accountSong = new CatalogSongInfo("100", "那个夏天", "久石让", "千与千寻", ["动画"], "JPTK00100001", 190000);
+        var candidates = new List<CatalogSongInfo>
+        {
+            new("201", "One Summer's Day", "Joe Hisaishi", "Spirited Away", ["Soundtrack"], "JPTK00100001", 190000),
+            new("202", "あの夏へ", "久石譲", "ベストアルバム", ["アニメ"], "JPTK00100001", 230000),
+            new("203", "あの夏へ", "久石譲", "千と千尋の神隠し", ["アニメ"], "JPTK00100001", 198000)
+        };
+
+        var picked = AppleCatalogResolver.DisambiguateIsrcCandidates(accountSong, "ja-JP", candidates);
+        Assert.NotNull(picked);
+        Assert.Equal("203", picked!.TrackId);
+        Assert.Equal("あの夏へ", picked.Title);
+    }
+
+    [Fact]
+    public async Task Engine_NegativeCache_AvoidsDuplicateLookups_AndClearsOnConfigChange()
+    {
+        var fakeResolver = new FakeCatalogResolver(
+            accountSong: new CatalogSongInfo("777", "Despacito", "Luis Fonsi", "Vida", ["Latin Pop"], "USUM71607007", 229000),
+            localizedByLang: new Dictionary<string, CatalogSongInfo>());
+
+        var engine = new TitleCorrectionEngine(ScopeConfig.Defaults(), new TitleCorrectionCache(), fakeResolver);
+        var raw = new RawSmtcTrack("Despacito", "Luis Fonsi", "Vida", "Luis Fonsi", [], TimeSpan.FromSeconds(229));
+
+        var r1 = await engine.ResolveAsync(raw);
+        Assert.Equal(CorrectionStatus.SkippedByPolicy, r1.Status);
+        Assert.Equal(1, fakeResolver.SearchCalls);
+
+        // Second call should hit negative cache without calling resolver again.
+        var r2 = await engine.ResolveAsync(raw);
+        Assert.Equal(CorrectionStatus.SkippedByPolicy, r2.Status);
+        Assert.Contains("NegativeCache", r2.Reason);
+        Assert.Equal(1, fakeResolver.SearchCalls);
+
+        // Updating config clears negative cache.
+        engine.UpdateConfig(ScopeConfig.Defaults());
+        var r3 = await engine.ResolveAsync(raw);
+        Assert.Equal(2, fakeResolver.SearchCalls);
+    }
+
+    [Fact]
     public void Cache_PrunesDisallowedLanguages_WhenConfigChanges()
     {
         var cache = new TitleCorrectionCache();

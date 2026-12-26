@@ -7,9 +7,15 @@ namespace TitleScope.Core;
 /// </summary>
 public sealed class TitleCorrectionEngine
 {
+    private sealed record NegativeEntry(CorrectionStatus Status, string Reason, DateTimeOffset ExpiresAtUtc);
+
+    private static readonly TimeSpan DeterministicMissTtl = TimeSpan.FromHours(24);
+    private static readonly TimeSpan TransientFailureTtl = TimeSpan.FromSeconds(5);
+
     private readonly IAppleCatalogResolver _resolver;
     private readonly TitleCorrectionCache _cache;
     private readonly ConcurrentDictionary<string, Task<CorrectionResult>> _inFlight = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, NegativeEntry> _negativeCache = new(StringComparer.Ordinal);
     private volatile ScopeConfig _config;
 
     public TitleCorrectionEngine(
@@ -25,9 +31,12 @@ public sealed class TitleCorrectionEngine
     public ScopeConfig Config => _config;
     public TitleCorrectionCache Cache => _cache;
 
+    public void ClearNegativeCache() => _negativeCache.Clear();
+
     public void UpdateConfig(ScopeConfig newConfig)
     {
         _config = newConfig;
+        _negativeCache.Clear();
         if (newConfig.FilterCachedAliases)
         {
             _cache.PruneDisallowed(newConfig);
@@ -71,6 +80,16 @@ public sealed class TitleCorrectionEngine
             }
         }
 
+        if (_negativeCache.TryGetValue(cacheKey, out var neg))
+        {
+            if (DateTimeOffset.UtcNow < neg.ExpiresAtUtc)
+            {
+                return Task.FromResult(Unchanged(normalized, neg.Status, $"NegativeCache: {neg.Reason}"));
+            }
+
+            _negativeCache.TryRemove(cacheKey, out _);
+        }
+
         // Deduplicate concurrent resolutions for the same track.
         var task = _inFlight.GetOrAdd(cacheKey, _ => ResolveInternalAsync(normalized, cacheKey, config, cancellationToken));
         task.ContinueWith(_ => _inFlight.TryRemove(cacheKey, out var _), TaskScheduler.Default);
@@ -110,13 +129,26 @@ public sealed class TitleCorrectionEngine
 
         if (!shouldProbe)
         {
-            return Unchanged(normalized, CorrectionStatus.SkippedByPolicy, "Skipped by RomajiOnly / language policy");
+            return RecordNegative(normalized, cacheKey, CorrectionStatus.SkippedByPolicy, "Skipped by RomajiOnly / language policy", isTransient: false);
         }
 
-        var accountSong = await _resolver.FindAccountCatalogSongAsync(normalized, config, cancellationToken).ConfigureAwait(false);
+        CatalogSongInfo? accountSong;
+        try
+        {
+            accountSong = await _resolver.FindAccountCatalogSongAsync(normalized, config, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            return RecordNegative(normalized, cacheKey, CorrectionStatus.NotFound, $"Lookup error: {ex.Message}", isTransient: true);
+        }
+
         if (accountSong is null)
         {
-            return Unchanged(normalized, CorrectionStatus.NotFound, "Not found in account storefront catalog");
+            return RecordNegative(normalized, cacheKey, CorrectionStatus.NotFound, "Not found in account storefront catalog", isTransient: true);
         }
 
         var mergedGenres = normalized.Genres.Count > 0
@@ -127,25 +159,25 @@ public sealed class TitleCorrectionEngine
         var targetLanguage = DetermineTargetLanguage(normalized, accountSong, mergedGenres, isrcs, knownArtistLang, config);
         if (string.IsNullOrWhiteSpace(targetLanguage))
         {
-            return Unchanged(normalized, CorrectionStatus.SkippedByPolicy, "No allowed target original language inferred");
+            return RecordNegative(normalized, cacheKey, CorrectionStatus.SkippedByPolicy, "No allowed target original language inferred", isTransient: false);
         }
 
         if (!config.IsLanguageAllowed(targetLanguage))
         {
-            return Unchanged(normalized, CorrectionStatus.FilteredOut, $"Language {targetLanguage} disabled by whitelist");
+            return RecordNegative(normalized, cacheKey, CorrectionStatus.FilteredOut, $"Language {targetLanguage} disabled by whitelist", isTransient: false);
         }
 
         // Prevent Western en-US resolution for a known non-English artist (e.g. confirmed ja-JP).
         if (ScopeConfig.IsConflictingEnglishAliasForKnownLanguage(targetLanguage, knownArtistLang))
         {
-            return Unchanged(normalized, CorrectionStatus.FilteredOut, $"Blocked en-US conflict for known {knownArtistLang} artist");
+            return RecordNegative(normalized, cacheKey, CorrectionStatus.FilteredOut, $"Blocked en-US conflict for known {knownArtistLang} artist", isTransient: false);
         }
 
         var localizedSong = await _resolver.FetchLocalizedSongAsync(accountSong, targetLanguage, config, cancellationToken)
             .ConfigureAwait(false);
         if (localizedSong is null)
         {
-            return Unchanged(normalized, CorrectionStatus.NotFound, $"No localized entry in {targetLanguage}");
+            return RecordNegative(normalized, cacheKey, CorrectionStatus.NotFound, $"No localized entry in {targetLanguage}", isTransient: true);
         }
 
         var alias = new ResolvedTrackAlias(
@@ -159,9 +191,10 @@ public sealed class TitleCorrectionEngine
 
         if (!IsAliasAcceptable(alias, normalized, config, out var reason))
         {
-            return Unchanged(normalized, CorrectionStatus.FilteredOut, reason);
+            return RecordNegative(normalized, cacheKey, CorrectionStatus.FilteredOut, reason, isTransient: false);
         }
 
+        _negativeCache.TryRemove(cacheKey, out _);
         _cache.PutTrack(cacheKey, alias);
         _cache.RememberArtistLanguage(normalized.Artist, targetLanguage);
         _cache.RememberArtistLanguage(alias.Artist, targetLanguage);
@@ -178,6 +211,18 @@ public sealed class TitleCorrectionEngine
             $"Resolved via {targetLanguage}");
     }
 
+    private CorrectionResult RecordNegative(
+        RawSmtcTrack normalized,
+        string cacheKey,
+        CorrectionStatus status,
+        string reason,
+        bool isTransient)
+    {
+        var ttl = isTransient ? TransientFailureTtl : DeterministicMissTtl;
+        _negativeCache[cacheKey] = new NegativeEntry(status, reason, DateTimeOffset.UtcNow + ttl);
+        return Unchanged(normalized, status, reason);
+    }
+
     private static string? DetermineTargetLanguage(
         RawSmtcTrack normalized,
         CatalogSongInfo accountSong,
@@ -186,6 +231,12 @@ public sealed class TitleCorrectionEngine
         string? knownArtistLang,
         ScopeConfig config)
     {
+        // 0. If genres & ISRC explicitly conflict (e.g. J-Pop + KR ISRC or Latin/Thai/Britpop genre), do not guess.
+        if (ScopeConfig.HasConflictingRegionalEvidence(genres, isrcs))
+        {
+            return null;
+        }
+
         // 1. Direct inference from genres & ISRC (matches ScopeConfig.inferOriginalLanguage).
         var inferred = config.InferOriginalLanguage(genres, isrcs);
         if (!string.IsNullOrWhiteSpace(inferred))

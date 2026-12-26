@@ -377,19 +377,43 @@ struct ScopeConfig {
     static bool IsJapaneseGenre(const std::wstring& g) {
         std::wstring n = ToLowerW(TrimW(g));
         static const wchar_t* kMarkers[] = {
-            L"j-pop", L"japanese", L"日本", L"日语", L"日語", L"anime", L"动漫", L"動漫", L"动画", L"動畫", L"enka", L"演歌", L"kayokyoku"
+            L"j-pop", L"j-rock", L"japanese", L"anime", L"アニメ", L"enka", L"kayokyoku", L"歌謡曲",
+            L"日本", L"日语", L"日語", L"动漫", L"動漫", L"动画", L"動畫", L"演歌"
+        };
+        for (auto* m : kMarkers) if (n.find(m) != std::wstring::npos) return true;
+        return false;
+    }
+
+    static bool IsKoreanGenre(const std::wstring& g) {
+        std::wstring n = ToLowerW(TrimW(g));
+        static const wchar_t* kMarkers[] = {
+            L"k-pop", L"k-rock", L"k-indie", L"k-hip-hop", L"korean",
+            L"韩国", L"韓國", L"韩语", L"韓語"
+        };
+        for (auto* m : kMarkers) if (n.find(m) != std::wstring::npos) return true;
+        return false;
+    }
+
+    static bool IsChineseGenre(const std::wstring& g) {
+        std::wstring n = ToLowerW(TrimW(g));
+        static const wchar_t* kMarkers[] = {
+            L"mandopop", L"cantopop", L"cantopop/hk-pop", L"c-pop", L"tai-pop", L"chinese",
+            L"国语", L"國語", L"华语", L"華語", L"粤语", L"粵語",
+            L"中文", L"香港", L"台湾", L"台灣", L"中国", L"中國", L"hong kong", L"taiwan"
         };
         for (auto* m : kMarkers) if (n.find(m) != std::wstring::npos) return true;
         return false;
     }
 
     static bool IsChineseOrKoreanGenre(const std::wstring& g) {
+        return IsKoreanGenre(g) || IsChineseGenre(g);
+    }
+
+    static bool IsOtherRegionalGenre(const std::wstring& g) {
         std::wstring n = ToLowerW(TrimW(g));
         static const wchar_t* kMarkers[] = {
-            L"k-pop", L"korean", L"韩国", L"韓國", L"韩语", L"韓語",
-            L"mandopop", L"cantopop", L"c-pop", L"chinese",
-            L"国语", L"國語", L"华语", L"華語", L"粤语", L"粵語",
-            L"中文", L"香港", L"台湾", L"台灣", L"中国", L"中國", L"hong kong", L"taiwan"
+            L"britpop", L"french pop", L"german pop", L"latin", L"latin pop", L"brazilian", L"mpb",
+            L"indian pop", L"bollywood", L"thai pop", L"russian pop", L"arabic pop"
         };
         for (auto* m : kMarkers) if (n.find(m) != std::wstring::npos) return true;
         return false;
@@ -398,9 +422,10 @@ struct ScopeConfig {
     static bool IsCjkOrAsianGenre(const std::wstring& g) {
         std::wstring n = ToLowerW(TrimW(g));
         static const wchar_t* kMarkers[] = {
-            L"j-pop", L"k-pop", L"c-pop", L"mandopop", L"cantopop",
+            L"j-pop", L"j-rock", L"k-pop", L"k-rock", L"k-indie", L"k-hip-hop",
+            L"c-pop", L"mandopop", L"cantopop", L"cantopop/hk-pop", L"tai-pop",
             L"japanese", L"korean", L"chinese", L"hong kong", L"taiwan",
-            L"anime", L"enka", L"kayokyoku", L"thai", L"bollywood", L"indian",
+            L"anime", L"アニメ", L"enka", L"kayokyoku", L"歌謡曲", L"thai", L"bollywood", L"indian",
             L"arabic", L"russian",
             L"日本", L"日语", L"日語", L"韩国", L"韓國", L"韩语", L"韓語",
             L"国语", L"國語", L"华语", L"華語", L"粤语", L"粵語", L"中文",
@@ -515,19 +540,35 @@ struct ScopeConfig {
         return true;
     }
 
+    static bool HasConflictingRegionalEvidence(
+        const std::vector<std::wstring>& genres, const std::string& isrc) {
+        std::unordered_set<std::string> eastAsian;
+        for (const auto& g : genres) {
+            if (TrimW(g).empty()) continue;
+            if (IsOtherRegionalGenre(g)) return true;
+            if (IsJapaneseGenre(g)) eastAsian.insert("ja-JP");
+            if (IsKoreanGenre(g)) eastAsian.insert("ko-KR");
+            if (IsChineseGenre(g)) eastAsian.insert("zh-Hans-CN");
+        }
+        if (isrc.size() >= 2) {
+            std::string cc = isrc.substr(0, 2);
+            for (char& c : cc) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+            if (cc == "JP") eastAsian.insert("ja-JP");
+            else if (cc == "KR") eastAsian.insert("ko-KR");
+            else if (cc == "CN" || cc == "HK" || cc == "MO" || cc == "TW") eastAsian.insert("zh-Hans-CN");
+        }
+        return eastAsian.size() > 1;
+    }
+
     std::string InferOriginalLanguage(
         const std::vector<std::wstring>& genres, const std::string& isrc) const {
+        if (HasConflictingRegionalEvidence(genres, isrc)) return "";
         bool anyAsian = false;
         for (const auto& g : genres) {
             if (TrimW(g).empty()) continue;
             if (IsJapaneseGenre(g)) return allowJapanese ? "ja-JP" : "";
-            std::wstring n = ToLowerW(g);
-            if (n.find(L"k-pop") != std::wstring::npos || n.find(L"korean") != std::wstring::npos ||
-                n.find(L"韩国") != std::wstring::npos || n.find(L"韓國") != std::wstring::npos ||
-                n.find(L"韩语") != std::wstring::npos || n.find(L"韓語") != std::wstring::npos) {
-                return allowKorean ? "ko-KR" : "";
-            }
-            if (IsChineseOrKoreanGenre(g)) return allowChinese ? "zh-Hans-CN" : "";
+            if (IsKoreanGenre(g)) return allowKorean ? "ko-KR" : "";
+            if (IsChineseGenre(g)) return allowChinese ? "zh-Hans-CN" : "";
             if (IsCjkOrAsianGenre(g)) anyAsian = true;
         }
         if (isrc.size() >= 2) {
@@ -986,8 +1027,31 @@ struct TrackCache {
         }
     }
 
+    std::unordered_map<std::wstring, std::chrono::steady_clock::time_point> negativeEntries;
+
+    bool IsNegativelyCached(const std::wstring& key) {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = negativeEntries.find(key);
+        if (it == negativeEntries.end()) return false;
+        if (std::chrono::steady_clock::now() < it->second) return true;
+        negativeEntries.erase(it);
+        return false;
+    }
+
+    void PutNegative(const std::wstring& key, bool isTransient) {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto ttl = isTransient ? std::chrono::seconds(5) : std::chrono::hours(24);
+        negativeEntries[key] = std::chrono::steady_clock::now() + ttl;
+    }
+
+    void ClearNegative() {
+        std::lock_guard<std::mutex> lock(mtx);
+        negativeEntries.clear();
+    }
+
     void PruneDisallowed(const ScopeConfig& cfg) {
         std::lock_guard<std::mutex> lock(mtx);
+        negativeEntries.clear();
         bool changed = false;
         for (auto it = tracks.begin(); it != tracks.end();) {
             if (!cfg.IsAliasAllowed(it->second.language, it->second.title, it->second.artist)) {
@@ -1004,6 +1068,7 @@ struct TrackCache {
         std::lock_guard<std::mutex> lock(mtx);
         tracks.clear();
         artistLangs.clear();
+        negativeEntries.clear();
         PersistLocked();
     }
 };
@@ -1209,9 +1274,9 @@ std::vector<CatalogSong> SearchWebCatalog(
     return out;
 }
 
-std::optional<CatalogSong> FetchWebCatalogSingle(const std::string& path) {
+std::vector<CatalogSong> FetchWebCatalogSongs(const std::string& path) {
     std::string token = GetPublicWebToken();
-    if (token.empty()) return std::nullopt;
+    if (token.empty()) return {};
 
     std::wstring headers = L"Authorization: Bearer " + Utf8ToWide(token) +
                            L"\r\nOrigin: https://music.apple.com\r\nReferer: https://music.apple.com/\r\n";
@@ -1219,16 +1284,25 @@ std::optional<CatalogSong> FetchWebCatalogSingle(const std::string& path) {
     if (resp.statusCode == 401) {
         std::lock_guard<std::mutex> lock(g_webToken.mtx);
         g_webToken.token.clear();
-        return std::nullopt;
+        return {};
     }
-    if (resp.statusCode != 200 || resp.body.empty()) return std::nullopt;
+    if (resp.statusCode != 200 || resp.body.empty()) return {};
 
     JsonValue root;
-    if (!JsonParser(resp.body).Parse(root)) return std::nullopt;
-    if (const auto* data = root.Get("data"); data && data->type == JsonValue::Type::Array && !data->arrVal.empty()) {
-        return ParseWebSong(data->arrVal[0]);
+    if (!JsonParser(resp.body).Parse(root)) return {};
+    std::vector<CatalogSong> out;
+    if (const auto* data = root.Get("data"); data && data->type == JsonValue::Type::Array) {
+        for (const auto& item : data->arrVal) {
+            if (auto parsed = ParseWebSong(item)) out.push_back(std::move(*parsed));
+        }
     }
-    return std::nullopt;
+    return out;
+}
+
+std::optional<CatalogSong> FetchWebCatalogSingle(const std::string& path) {
+    auto list = FetchWebCatalogSongs(path);
+    if (list.empty()) return std::nullopt;
+    return list[0];
 }
 
 std::vector<CatalogSong> ParseItunesResults(const std::string& body) {
@@ -1480,6 +1554,11 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
     }
 
     // Determine target original language
+    if (ScopeConfig::HasConflictingRegionalEvidence(accountSong->genres, accountSong->isrc)) {
+        LogDebug(L"[跳过] 地区流派与 ISRC 冲突: " + title + L" - " + artist);
+        return std::nullopt;
+    }
+
     std::string targetLang = cfg.InferOriginalLanguage(accountSong->genres, accountSong->isrc);
     if (targetLang.empty() && !knownArtistLang.empty() && cfg.IsLanguageAllowed(knownArtistLang)) {
         targetLang = knownArtistLang;
@@ -1505,10 +1584,49 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
         localized = FetchWebCatalogSingle("/v1/catalog/" + targetSf + "/songs/" + accountSong->trackId + "?l=" + targetLang);
         if (!accountSong->isrc.empty() &&
             (!localized || ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, localized->title, accountSong->title))) {
-            auto byIsrc = FetchWebCatalogSingle("/v1/catalog/" + targetSf + "/songs?filter[isrc]=" +
-                                                UrlEncodeUtf8(accountSong->isrc) + "&l=" + targetLang);
-            if (byIsrc && !ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, byIsrc->title, accountSong->title)) {
-                localized = std::move(byIsrc);
+            auto isrcCands = FetchWebCatalogSongs("/v1/catalog/" + targetSf + "/songs?filter[isrc]=" +
+                                                  UrlEncodeUtf8(accountSong->isrc) + "&l=" + targetLang);
+            // Multi-release ISRC disambiguation (album match + relaxed 15s duration tolerance + native script bonus)
+            std::wstring normAccAlbum = NormalizeComparableW(StripAlbumSuffix(accountSong->album));
+            int bestScore = -9999;
+            const CatalogSong* bestIsrc = nullptr;
+            for (const auto& c : isrcCands) {
+                if (ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, c.title, accountSong->title)) continue;
+                int score = 0;
+                if (!accountSong->trackId.empty() && accountSong->trackId == c.trackId) score += 80;
+                std::wstring cAlbum = NormalizeComparableW(StripAlbumSuffix(c.album));
+                if (!normAccAlbum.empty() && !cAlbum.empty()) {
+                    if (cAlbum == normAccAlbum) score += 45;
+                    else if (cAlbum.find(normAccAlbum) != std::wstring::npos || normAccAlbum.find(cAlbum) != std::wstring::npos) score += 22;
+                }
+                if (accountSong->durationMs > 1000 && c.durationMs > 1000) {
+                    int64_t diff = std::llabs(accountSong->durationMs - c.durationMs);
+                    if (diff <= 2500) score += 30;
+                    else if (diff <= 8000) score += 18;
+                    else if (diff <= 15000) score += 8;
+                    else score -= 25;
+                }
+                if (ScopeConfig::IsJapaneseLanguage(targetLang)) {
+                    if (ScopeConfig::ContainsKana(c.title) || ScopeConfig::ContainsKana(c.artist)) score += 20;
+                    else if (ScopeConfig::ContainsHan(c.title) || ScopeConfig::ContainsHan(c.artist)) score += 10;
+                }
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestIsrc = &c;
+                }
+            }
+            if (bestIsrc) {
+                localized = *bestIsrc;
+                LogDebug(L"[Catalog] ISRC 多版本消歧命中: " + localized->title + L" - " + localized->artist);
+            }
+        }
+
+        // AM++ v1.7.6-beta global fallback: query "us" storefront with ?l={targetLang} when original storefront 404s.
+        if (!localized && targetSf != "us") {
+            auto usLocalized = FetchWebCatalogSingle("/v1/catalog/us/songs/" + accountSong->trackId + "?l=" + targetLang);
+            if (usLocalized && !ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, usLocalized->title, accountSong->title)) {
+                localized = std::move(usLocalized);
+                LogDebug(L"[Catalog] US 全球兜底命中: " + localized->title + L" - " + localized->artist);
             }
         }
     }
@@ -1734,6 +1852,11 @@ HRESULT STDMETHODCALLTYPE Hooked_DisplayUpdater_Update(void* pThis) {
         }
     }
 
+    // Fast path: negative cache hit -> skip redundant HTTP lookup.
+    if (g_cache.IsNegativelyCached(cacheKey)) {
+        return Original_DisplayUpdater_Update(pThis);
+    }
+
     // Let original Update() complete immediately so playback, cover art, and timeline never block.
     HRESULT hr = Original_DisplayUpdater_Update(pThis);
 
@@ -1776,7 +1899,12 @@ HRESULT STDMETHODCALLTYPE Hooked_DisplayUpdater_Update(void* pThis) {
         if (g_unloading.load() || gen != g_trackGeneration.load()) return;
 
         auto resolved = ResolveOriginalTrack(parsed.cleanTitle, parsed.cleanArtist, parsed.cleanAlbum, durMs, cfg);
-        if (!resolved || g_unloading.load() || gen != g_trackGeneration.load()) return;
+        if (!resolved) {
+            // Short 5s cooldown so transient network failures recover quickly, while preventing immediate loops.
+            g_cache.PutNegative(cacheKey, /*isTransient=*/true);
+            return;
+        }
+        if (g_unloading.load() || gen != g_trackGeneration.load()) return;
 
         g_cache.Put(cacheKey, *resolved);
         g_cache.RememberArtistLang(parsed.cleanArtist, resolved->language);
@@ -1784,6 +1912,7 @@ HRESULT STDMETHODCALLTYPE Hooked_DisplayUpdater_Update(void* pThis) {
 
         if (resolved->title == parsed.cleanTitle && resolved->artist == parsed.cleanArtist &&
             (resolved->album.empty() || resolved->album == parsed.cleanAlbum)) {
+            g_cache.PutNegative(cacheKey, /*isTransient=*/false);
             return;
         }
 

@@ -56,11 +56,18 @@ public sealed record ScopeConfig
         "JM", "BB", "TT", "PR"
     };
 
+    private static readonly string[] OtherRegionalGenreMarkers =
+    [
+        "britpop", "french pop", "german pop", "latin", "latin pop", "brazilian", "mpb",
+        "indian pop", "bollywood", "thai pop", "russian pop", "arabic pop"
+    ];
+
     private static readonly string[] CjkOrAsianGenreMarkers =
     [
-        "j-pop", "k-pop", "c-pop", "mandopop", "cantopop",
+        "j-pop", "j-rock", "k-pop", "k-rock", "k-indie", "k-hip-hop",
+        "c-pop", "mandopop", "cantopop", "cantopop/hk-pop", "tai-pop",
         "japanese", "korean", "chinese", "hong kong", "taiwan",
-        "anime", "enka", "kayokyoku", "thai", "bollywood", "indian",
+        "anime", "アニメ", "enka", "kayokyoku", "歌謡曲", "thai", "bollywood", "indian",
         "arabic", "russian",
         "日本", "日语", "日語", "韩国", "韓國", "韩语", "韓語",
         "国语", "國語", "华语", "華語", "粤语", "粵語", "中文",
@@ -285,10 +292,13 @@ public sealed record ScopeConfig
         }
 
         var norm = genre.Trim().ToLowerInvariant();
-        return ContainsAnyMarker(norm, "j-pop", "japanese", "日本", "日语", "日語", "anime", "动漫", "動漫", "动画", "動畫", "enka", "演歌", "kayokyoku");
+        return ContainsAnyMarker(
+            norm,
+            "j-pop", "j-rock", "japanese", "anime", "アニメ", "enka", "kayokyoku", "歌謡曲",
+            "日本", "日语", "日語", "动漫", "動漫", "动画", "動畫", "演歌");
     }
 
-    public static bool IsChineseOrKoreanGenre(string? genre)
+    public static bool IsKoreanGenre(string? genre)
     {
         if (string.IsNullOrWhiteSpace(genre))
         {
@@ -298,11 +308,45 @@ public sealed record ScopeConfig
         var norm = genre.Trim().ToLowerInvariant();
         return ContainsAnyMarker(
             norm,
-            "k-pop", "korean", "韩国", "韓國", "韩语", "韓語",
-            "mandopop", "cantopop", "c-pop", "chinese",
+            "k-pop", "k-rock", "k-indie", "k-hip-hop", "korean",
+            "韩国", "韓國", "韩语", "韓語");
+    }
+
+    public static bool IsChineseGenre(string? genre)
+    {
+        if (string.IsNullOrWhiteSpace(genre))
+        {
+            return false;
+        }
+
+        var norm = genre.Trim().ToLowerInvariant();
+        return ContainsAnyMarker(
+            norm,
+            "mandopop", "cantopop", "cantopop/hk-pop", "c-pop", "tai-pop", "chinese",
             "国语", "國語", "华语", "華語", "粤语", "粵語",
             "中文", "香港", "台湾", "台灣", "中国", "中國",
             "hong kong", "taiwan");
+    }
+
+    public static bool IsChineseOrKoreanGenre(string? genre) => IsKoreanGenre(genre) || IsChineseGenre(genre);
+
+    public static bool IsOtherRegionalGenre(string? genre)
+    {
+        if (string.IsNullOrWhiteSpace(genre))
+        {
+            return false;
+        }
+
+        var norm = genre.Trim().ToLowerInvariant();
+        foreach (var marker in OtherRegionalGenreMarkers)
+        {
+            if (norm.Contains(marker, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public static bool IsWesternIsrc(string? isrc)
@@ -568,37 +612,43 @@ public sealed record ScopeConfig
         return !IsChineseOrKoreanGenre(genre);
     }
 
-    public string? InferOriginalLanguage(IEnumerable<string>? genres, IEnumerable<string>? isrcs)
+    /// <summary>
+    /// Detects conflicting East Asian / regional evidence between genres and ISRCs
+    /// (ported from AM++ v1.7.6-beta AppleOriginalMetadataPolicy.hasConflictingRegionalEvidence).
+    /// </summary>
+    public static bool HasConflictingRegionalEvidence(IEnumerable<string>? genres, IEnumerable<string>? isrcs)
     {
-        var anyAsianGenre = false;
+        var eastAsianLangs = new HashSet<string>(StringComparer.Ordinal);
         if (genres is not null)
         {
-            foreach (var g in genres)
+            foreach (var raw in genres)
             {
-                if (string.IsNullOrWhiteSpace(g))
+                if (string.IsNullOrWhiteSpace(raw))
                 {
                     continue;
                 }
 
-                var norm = g.Trim().ToLowerInvariant();
-                if (ContainsAnyMarker(norm, "j-pop", "japanese", "日本", "日语", "日語", "anime", "动漫", "動漫", "动画", "動畫", "enka", "演歌", "kayokyoku"))
+                foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
                 {
-                    return AllowJapanese ? "ja-JP" : null;
-                }
+                    if (IsOtherRegionalGenre(part))
+                    {
+                        return true;
+                    }
 
-                if (ContainsAnyMarker(norm, "k-pop", "korean", "韩国", "韓國", "韩语", "韓語"))
-                {
-                    return AllowKorean ? "ko-KR" : null;
-                }
+                    if (IsJapaneseGenre(part))
+                    {
+                        eastAsianLangs.Add("ja-JP");
+                    }
 
-                if (ContainsAnyMarker(norm, "mandopop", "cantopop", "c-pop", "chinese", "国语", "國語", "华语", "華語", "粤语", "粵語", "中文", "香港", "台湾", "台灣", "中国", "中國", "hong kong", "taiwan"))
-                {
-                    return AllowChinese ? "zh-Hans-CN" : null;
-                }
+                    if (IsKoreanGenre(part))
+                    {
+                        eastAsianLangs.Add("ko-KR");
+                    }
 
-                if (IsCjkOrAsianGenre(g))
-                {
-                    anyAsianGenre = true;
+                    if (IsChineseGenre(part))
+                    {
+                        eastAsianLangs.Add("zh-Hans-CN");
+                    }
                 }
             }
         }
@@ -606,6 +656,85 @@ public sealed record ScopeConfig
         if (isrcs is not null)
         {
             foreach (var raw in isrcs)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                var trimmed = raw.Trim();
+                if (trimmed.Length < 2)
+                {
+                    continue;
+                }
+
+                var country = trimmed[..2].ToUpperInvariant();
+                if (country == "JP")
+                {
+                    eastAsianLangs.Add("ja-JP");
+                }
+                else if (country == "KR")
+                {
+                    eastAsianLangs.Add("ko-KR");
+                }
+                else if (country is "CN" or "HK" or "MO" or "TW")
+                {
+                    eastAsianLangs.Add("zh-Hans-CN");
+                }
+            }
+        }
+
+        return eastAsianLangs.Count > 1;
+    }
+
+    public string? InferOriginalLanguage(IEnumerable<string>? genres, IEnumerable<string>? isrcs)
+    {
+        var genreList = genres?.ToList();
+        var isrcList = isrcs?.ToList();
+
+        if (HasConflictingRegionalEvidence(genreList, isrcList))
+        {
+            return null;
+        }
+
+        var anyAsianGenre = false;
+        if (genreList is not null)
+        {
+            foreach (var raw in genreList)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                foreach (var g in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                {
+                    if (IsJapaneseGenre(g))
+                    {
+                        return AllowJapanese ? "ja-JP" : null;
+                    }
+
+                    if (IsKoreanGenre(g))
+                    {
+                        return AllowKorean ? "ko-KR" : null;
+                    }
+
+                    if (IsChineseGenre(g))
+                    {
+                        return AllowChinese ? "zh-Hans-CN" : null;
+                    }
+
+                    if (IsCjkOrAsianGenre(g))
+                    {
+                        anyAsianGenre = true;
+                    }
+                }
+            }
+        }
+
+        if (isrcList is not null)
+        {
+            foreach (var raw in isrcList)
             {
                 if (string.IsNullOrWhiteSpace(raw))
                 {

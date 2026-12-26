@@ -118,6 +118,7 @@ public sealed class SmtcProxyService : IDisposable
     public void ClearCacheAndRefresh()
     {
         _engine.Cache.Clear();
+        _engine.ClearNegativeCache();
         Log("已清空本地元数据缓存。");
         _ = ForceRefreshCurrentTrackAsync();
     }
