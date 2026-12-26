@@ -27,6 +27,7 @@ jobs:
           inline PCWSTR Wh_GetStringSetting(PCWSTR) { return L"cn"; }
           inline void Wh_FreeStringSetting(PCWSTR) {}
           inline BOOL Wh_SetFunctionHook(void*, void*, void**) { return TRUE; }
+          inline BOOL Wh_ApplyHookOperations() { return TRUE; }
           "@ | Set-Content -Encoding UTF8 build-wh/windhawk_shim.h
 
           g++ -std=c++17 -Wall -Wextra -Wno-unused-function -shared `

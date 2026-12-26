@@ -227,6 +227,26 @@ public sealed class TitleScopeCoreTests
     }
 
     [Fact]
+    public async Task Engine_RestoresChineseLocalizedJapaneseArtist_WhenTitleAlreadyHasKana()
+    {
+        var fakeResolver = new FakeCatalogResolver(
+            accountSong: new CatalogSongInfo("1479620001", "イエスタデイ", "Official胡子男dism", "Traveler", ["J-Pop"], "JPPC01901234", 299000),
+            localizedByLang: new Dictionary<string, CatalogSongInfo>
+            {
+                ["ja-JP"] = new("1479620001", "イエスタデイ", "Official髭男dism", "Traveler", ["J-Pop"], "JPPC01901234", 299000)
+            });
+
+        var engine = new TitleCorrectionEngine(ScopeConfig.Defaults(), new TitleCorrectionCache(), fakeResolver);
+        var raw = new RawSmtcTrack("イエスタデイ", "Official胡子男dism", "Traveler", "Official胡子男dism", [], TimeSpan.FromSeconds(299));
+
+        var result = await engine.ResolveAsync(raw);
+        Assert.Equal(CorrectionStatus.Resolved, result.Status);
+        Assert.Equal("イエスタデイ", result.EffectiveTitle);
+        Assert.Equal("Official髭男dism", result.EffectiveArtist);
+        Assert.Equal("ja-JP", result.ResolvedLanguage);
+    }
+
+    [Fact]
     public void Cache_PrunesDisallowedLanguages_WhenConfigChanges()
     {
         var cache = new TitleCorrectionCache();

@@ -101,6 +101,7 @@ using HSTRING = void*;
 
 struct WinRtApi {
     using RoInitializeFn = HRESULT(WINAPI*)(int initType);
+    using RoUninitializeFn = void(WINAPI*)();
     using RoActivateInstanceFn = HRESULT(WINAPI*)(HSTRING activatableClassId, IUnknown** instance);
     using WindowsCreateStringFn = HRESULT(WINAPI*)(LPCWSTR sourceString, UINT32 length, HSTRING* string);
     using WindowsDeleteStringFn = HRESULT(WINAPI*)(HSTRING string);
@@ -108,6 +109,7 @@ struct WinRtApi {
 
     HMODULE combase = nullptr;
     RoInitializeFn RoInitialize = nullptr;
+    RoUninitializeFn RoUninitialize = nullptr;
     RoActivateInstanceFn RoActivateInstance = nullptr;
     WindowsCreateStringFn WindowsCreateString = nullptr;
     WindowsDeleteStringFn WindowsDeleteString = nullptr;
@@ -119,6 +121,7 @@ struct WinRtApi {
             return false;
         }
         RoInitialize = reinterpret_cast<RoInitializeFn>(GetProcAddress(combase, "RoInitialize"));
+        RoUninitialize = reinterpret_cast<RoUninitializeFn>(GetProcAddress(combase, "RoUninitialize"));
         RoActivateInstance = reinterpret_cast<RoActivateInstanceFn>(GetProcAddress(combase, "RoActivateInstance"));
         WindowsCreateString = reinterpret_cast<WindowsCreateStringFn>(GetProcAddress(combase, "WindowsCreateString"));
         WindowsDeleteString = reinterpret_cast<WindowsDeleteStringFn>(GetProcAddress(combase, "WindowsDeleteString"));
@@ -1415,11 +1418,20 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
 
     std::string knownArtistLang = g_cache.GetArtistLang(artist);
     bool isJpCtx = ScopeConfig::IsJapaneseLanguage(knownArtistLang) ||
-                   ScopeConfig::ContainsKana(artist) || ScopeConfig::ContainsKana(album);
+                   ScopeConfig::ContainsKana(title) ||
+                   ScopeConfig::ContainsKana(artist) ||
+                   ScopeConfig::ContainsKana(album);
+
+    bool shouldProbeJpHanArtist = cfg.allowJapanese && cfg.restoreJapaneseHanTitles &&
+                                  ScopeConfig::ContainsHan(artist) &&
+                                  !ScopeConfig::ContainsKana(artist) &&
+                                  !ScopeConfig::ContainsHangul(artist) &&
+                                  isJpCtx;
 
     bool shouldProbe = cfg.ShouldCorrectTitle(title) ||
                        cfg.ShouldProbeEnglishCandidate(title, artist) ||
                        cfg.ShouldProbeJapaneseHanCandidate(title, artist, isJpCtx) ||
+                       shouldProbeJpHanArtist ||
                        (!TrimW(artist).empty() && cfg.ShouldCorrectTitle(artist));
     if (!shouldProbe) {
         LogDebug(L"[跳过] 策略不需要探测: " + title + L" - " + artist);
@@ -1826,14 +1838,16 @@ void LoadSettings() {
     }
 }
 
-bool InstallSmtcHooks() {
+bool InstallSmtcHooksOnWorkerThread() {
     if (!g_winrt.Load()) {
         Wh_Log(L"[TitleScope] 无法加载 combase.dll");
         return false;
     }
 
+    bool roInitCalled = false;
     if (g_winrt.RoInitialize) {
-        g_winrt.RoInitialize(1); // RO_INIT_MULTITHREADED (S_FALSE or RPC_E_CHANGED_MODE is fine)
+        HRESULT initHr = g_winrt.RoInitialize(1); // RO_INIT_MULTITHREADED on worker thread ONLY
+        roInitCalled = SUCCEEDED(initHr);
     }
 
     ScopedHString className(L"Windows.Media.Playback.MediaPlayer");
@@ -1841,6 +1855,7 @@ bool InstallSmtcHooks() {
     HRESULT hr = g_winrt.RoActivateInstance(className.Get(), &player);
     if (FAILED(hr) || !player) {
         Wh_Log(L"[TitleScope] RoActivateInstance(MediaPlayer) 失败: 0x%08X", static_cast<unsigned>(hr));
+        if (roInitCalled && g_winrt.RoUninitialize) g_winrt.RoUninitialize();
         return false;
     }
 
@@ -1858,7 +1873,7 @@ bool InstallSmtcHooks() {
                 if (Wh_SetFunctionHook(updateFn, reinterpret_cast<void*>(Hooked_DisplayUpdater_Update),
                                        reinterpret_cast<void**>(&Original_DisplayUpdater_Update))) {
                     ok = true;
-                    Wh_Log(L"[TitleScope] 已挂载 ISystemMediaTransportControlsDisplayUpdater::Update Hook");
+                    Wh_Log(L"[TitleScope] 已注册 ISystemMediaTransportControlsDisplayUpdater::Update Hook");
                 }
                 reinterpret_cast<IUnknown*>(updater)->Release();
             }
@@ -1869,7 +1884,7 @@ bool InstallSmtcHooks() {
                 void* timelineFn = GetVtableMethod<void*>(smtc2, 12);
                 if (Wh_SetFunctionHook(timelineFn, reinterpret_cast<void*>(Hooked_Smtc2_UpdateTimeline),
                                        reinterpret_cast<void**>(&Original_Smtc2_UpdateTimeline))) {
-                    Wh_Log(L"[TitleScope] 已挂载 ISystemMediaTransportControls2::UpdateTimelineProperties 观察器");
+                    Wh_Log(L"[TitleScope] 已注册 ISystemMediaTransportControls2::UpdateTimelineProperties 观察器");
                 }
                 reinterpret_cast<IUnknown*>(smtc2)->Release();
             }
@@ -1880,6 +1895,20 @@ bool InstallSmtcHooks() {
     }
 
     player->Release();
+
+    if (ok) {
+        if (Wh_ApplyHookOperations()) {
+            Wh_Log(L"[TitleScope] SMTC 原地改写 Hook 已生效");
+        } else {
+            Wh_Log(L"[TitleScope] Wh_ApplyHookOperations 失败");
+            ok = false;
+        }
+    }
+
+    if (roInitCalled && g_winrt.RoUninitialize) {
+        g_winrt.RoUninitialize();
+    }
+
     return ok;
 }
 
@@ -1890,7 +1919,26 @@ BOOL Wh_ModInit() {
     g_unloading.store(false);
     g_cache.Load();
     LoadSettings();
-    return InstallSmtcHooks() ? TRUE : FALSE;
+
+    // Never call RoInitialize / RoActivateInstance on AppleMusic.exe's startup main thread
+    // (doing so changes the main thread COM apartment to MTA and crashes WinUI 3 initialization).
+    // Defer COM activation + hook installation to a dedicated worker thread after startup settles.
+    g_activeWorkers++;
+    std::thread([]() {
+        struct Guard {
+            ~Guard() { g_activeWorkers--; }
+        } guard;
+
+        // Wait briefly for AppleMusic.exe WinUI3/STA startup to finish.
+        for (int i = 0; i < 15 && !g_unloading.load(); i++) {
+            Sleep(100);
+        }
+        if (g_unloading.load()) return;
+
+        InstallSmtcHooksOnWorkerThread();
+    }).detach();
+
+    return TRUE;
 }
 
 void Wh_ModUninit() {

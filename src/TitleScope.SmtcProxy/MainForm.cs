@@ -41,10 +41,11 @@ internal sealed class MainForm : Form
         _service = service;
 
         Text = "TitleScope SMTC Proxy — Apple Music 原地区标题代理";
-        Size = new Size(760, 680);
-        MinimumSize = new Size(680, 600);
+        AutoScaleMode = AutoScaleMode.Dpi;
+        ClientSize = new Size(940, 800);
+        MinimumSize = new Size(840, 700);
         StartPosition = FormStartPosition.CenterScreen;
-        Font = new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point);
+        Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Regular, GraphicsUnit.Point);
 
         var root = new TableLayoutPanel
         {
@@ -65,6 +66,7 @@ internal sealed class MainForm : Form
             Text = "实时 SMTC 代理状态（在 Lyricify 等歌词软件中选择 TitleScopeSmtcProxy 会话）",
             Dock = DockStyle.Fill,
             AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Padding = new Padding(10)
         };
         var statusTable = new TableLayoutPanel
@@ -73,7 +75,7 @@ internal sealed class MainForm : Form
             ColumnCount = 2,
             AutoSize = true
         };
-        statusTable.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110));
+        statusTable.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         statusTable.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100F));
 
         _lblConnection = CreateValueLabel("正在初始化...");
@@ -419,13 +421,13 @@ internal sealed class MainForm : Form
         new()
         {
             Text = text,
+            Dock = DockStyle.Fill,
             AutoSize = true,
             AutoEllipsis = true,
-            MaximumSize = new Size(580, 0),
             Margin = new Padding(0, 3, 0, 3),
             Font = bold
-                ? new Font("Microsoft YaHei UI", 9F, FontStyle.Bold, GraphicsUnit.Point)
-                : new Font("Microsoft YaHei UI", 9F, FontStyle.Regular, GraphicsUnit.Point)
+                ? new Font("Microsoft YaHei UI", 9.5F, FontStyle.Bold, GraphicsUnit.Point)
+                : new Font("Microsoft YaHei UI", 9.5F, FontStyle.Regular, GraphicsUnit.Point)
         };
 
     private static void AddStatusRow(TableLayoutPanel table, int row, string caption, Control valueControl)

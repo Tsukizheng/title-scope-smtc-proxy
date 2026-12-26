@@ -86,14 +86,25 @@ public sealed class TitleCorrectionEngine
         var primaryGenre = normalized.Genres.FirstOrDefault();
         var knownArtistLang = _cache.GetArtistLanguage(normalized.Artist);
         var isJapaneseContext = ScopeConfig.IsJapaneseLanguage(knownArtistLang)
+                                || ScopeConfig.ContainsKana(normalized.Title)
                                 || ScopeConfig.ContainsKana(normalized.Artist)
                                 || ScopeConfig.ContainsKana(normalized.AlbumTitle)
                                 || normalized.Genres.Any(ScopeConfig.IsJapaneseGenre);
 
-        // Quick pre-filter: check whether the incoming title is eligible for probing at all.
+        // Allow probing when a Japanese track (e.g. Kana title "イエスタデイ") has a Chinese-localized
+        // Han artist name (e.g. "Official胡子男dism" -> "Official髭男dism", "宇多田光" -> "宇多田ヒカル").
+        var shouldProbeJapaneseHanArtist = config.AllowJapanese
+                                           && config.RestoreJapaneseHanTitles
+                                           && ScopeConfig.ContainsHan(normalized.Artist)
+                                           && !ScopeConfig.ContainsKana(normalized.Artist)
+                                           && !ScopeConfig.ContainsHangul(normalized.Artist)
+                                           && isJapaneseContext;
+
+        // Quick pre-filter: check whether the incoming title/artist is eligible for probing at all.
         var shouldProbe = config.ShouldCorrectTitle(normalized.Title)
                           || config.ShouldProbeEnglishCandidate(normalized.Title, normalized.Artist, primaryGenre, false)
                           || config.ShouldProbeJapaneseHanCandidate(normalized.Title, normalized.Artist, primaryGenre, isJapaneseContext)
+                          || shouldProbeJapaneseHanArtist
                           || (!string.IsNullOrWhiteSpace(normalized.Artist)
                               && config.ShouldCorrectTitle(normalized.Artist));
 
