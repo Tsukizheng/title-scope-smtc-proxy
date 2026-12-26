@@ -41,11 +41,18 @@ internal sealed class MainForm : Form
         _service = service;
 
         Text = "TitleScope SMTC Proxy — Apple Music 原地区标题代理";
+        AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(940, 800);
-        MinimumSize = new Size(840, 700);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Microsoft YaHei UI", 9.5F, FontStyle.Regular, GraphicsUnit.Point);
+
+        var scaledDefault = LogicalToDeviceUnits(new Size(980, 720));
+        var scaledMin = LogicalToDeviceUnits(new Size(840, 620));
+        var workArea = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
+        var maxW = (int)(workArea.Width * 0.92);
+        var maxH = (int)(workArea.Height * 0.90);
+        ClientSize = new Size(Math.Min(scaledDefault.Width, maxW), Math.Min(scaledDefault.Height, maxH));
+        MinimumSize = new Size(Math.Min(scaledMin.Width, maxW), Math.Min(scaledMin.Height, maxH));
 
         var root = new TableLayoutPanel
         {
@@ -261,11 +268,6 @@ internal sealed class MainForm : Form
         {
             e.Cancel = true;
             Hide();
-            _trayIcon.ShowBalloonTip(
-                1500,
-                "TitleScope SMTC Proxy",
-                "已最小化到系统托盘，继续在后台为 Apple Music 修正 SMTC。",
-                ToolTipIcon.Info);
             return;
         }
 
