@@ -6,7 +6,7 @@
 
 ---
 
-## 方案 A：Windhawk Mod 原地改写 SMTC（推荐，完美兼容 Lyricify 时间戳优化）
+## 方案 A：Windhawk Mod 原地改写 SMTC（推荐）
 
 文件位置：[`windhawk-mod/apple-music-title-scope.wh.cpp`](windhawk-mod/apple-music-title-scope.wh.cpp)
 
@@ -37,4 +37,4 @@ dotnet publish src\TitleScope.SmtcProxy\TitleScope.SmtcProxy.csproj `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -o publish\win-x64
 ```
-* 在 SMTC 监听软件中选择 `TitleScopeSmtcProxy.exe`。
+* 在 SMTC 监听软件（如Lyricify, LyricsBlossom）中选择监听 `TitleScopeSmtcProxy.exe`。
