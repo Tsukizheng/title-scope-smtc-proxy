@@ -1,4 +1,4 @@
-name: Build Windows SMTC Proxy
+name: Build Windows SMTC Proxy & Windhawk Mod
 
 on:
   push:
@@ -14,6 +14,26 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Compile-check Windhawk Mod (C++17 / MinGW)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build-wh | Out-Null
+          @"
+          #pragma once
+          #include <windows.h>
+          #define Wh_Log(fmt, ...) ((void)0)
+          inline int Wh_GetIntSetting(PCWSTR) { return 1; }
+          inline PCWSTR Wh_GetStringSetting(PCWSTR) { return L"cn"; }
+          inline void Wh_FreeStringSetting(PCWSTR) {}
+          inline BOOL Wh_SetFunctionHook(void*, void*, void**) { return TRUE; }
+          "@ | Set-Content -Encoding UTF8 build-wh/windhawk_shim.h
+
+          g++ -std=c++17 -Wall -Wextra -Wno-unused-function -shared `
+            -include build-wh/windhawk_shim.h `
+            -x c++ windhawk-mod/apple-music-title-scope.wh.cpp `
+            -o build-wh/apple-music-title-scope.dll `
+            -lwinhttp -lole32 -luuid
 
       - name: Setup .NET 8
         uses: actions/setup-dotnet@v4

@@ -1,35 +1,39 @@
-# TitleScope SMTC Proxy（Windows Apple Music 原地区标题代理）
+# TitleScope for Windows Apple Music（SMTC 原地区标题增强）
 
-将 Android 版 AM++ 插件 [title-scope-plugin](https://github.com/Tsukizheng/title-scope-plugin) 的**原地区歌曲名/艺人名修正策略**移植到 Windows，作为独立零注入的 SMTC 代理程序运行，专为 **Lyricify**、AMLL 等读取 Windows SMTC 的歌词软件设计。
+将 Android 版 AM++ 插件 [title-scope-plugin](https://github.com/Tsukizheng/title-scope-plugin) 的**原地区歌曲名/艺人名修正策略**移植到 Windows 版 Apple Music。
 
-## 核心功能
+本仓库提供两种使用方案：
 
-1. **监听与转发 Apple Music SMTC**：自动监听 Windows 版 Apple Music（`AppleMusic.exe` / `AppleInc.AppleMusicWin`）会话，自动拆分其常见的 `艺人 — 专辑` 合并字段。
-2. **与 Android 版一致的原地区修正引擎**：
-   * 自定义语言白名单：日语 (`ja-JP`)、欧美英文原名 (`en-US`)、韩语 (`ko-KR`)、中文/华语 (`zh-Hans-CN`)、其他非拉丁语系。
-   * 支持**仅修正罗马音/拉丁标题**、**还原日语中文译名**（如「停表错觉」「那个夏天」）、**欧美英文原名还原**（如「布兰妮·斯皮尔斯」「加州旅馆」）、**拦截日区纯拉丁英文回退**及**艺人原地区语言保护**。
-   * 结合 **iTunes Search/Lookup API** 与 **Apple Music 公开网页目录 API**（自动获取匿名 Token 查询 ISRC 与流派，支持 `filter[isrc]` 跨区回退），并持久化缓存至 `%LocalAppData%\TitleScopeSmtcProxy\cache.json`。
-3. **适配 Lyricify 歌词滚动**：通过独立的虚拟 SMTC 会话（`TitleScopeSmtcProxy`）实时广播修正后的歌名、艺人、专辑、封面、播放状态与精确时间轴进度（`TimelineProperties`），并将播放/暂停/切歌/拖动进度指令转发回 Apple Music。
+---
 
-## 配合 Lyricify 使用
+## 方案 A：Windhawk Mod 原地改写 SMTC（推荐，完美兼容 Lyricify 时间戳优化）
 
-1. 从本仓库 **Actions → Build Windows SMTC Proxy** 下载最新构建的 `TitleScopeSmtcProxy.exe`（或本地编译）。
-2. 启动 Apple Music 桌面端并运行 `TitleScopeSmtcProxy.exe`（支持最小化到系统托盘及开机自启动）。
-3. 在 **Lyricify** 的播放源 / SMTC 设置中，选择监听 **`TitleScopeSmtcProxy`** 会话即可。
+文件位置：[`windhawk-mod/apple-music-title-scope.wh.cpp`](windhawk-mod/apple-music-title-scope.wh.cpp)
 
-## 本地编译与打包（Windows）
+* **工作原理**：在 `AppleMusic.exe` 进程内 Hook WinRT `ISystemMediaTransportControlsDisplayUpdater::Update`，原地改写 Apple Music 自己发出的歌名、艺人名与专辑名；同时只读观察 `UpdateTimelineProperties` 获取曲目时长，**完全不修改原生封面与时间戳**。
+* **核心优势**：
+  * **100% 保留 Apple Music 原生 `SourceAppUserModelId`**，Lyricify / AMLL 等软件针对桌面端 Apple Music 的时间戳补偿与专属优化全部自动生效。
+  * **封面零延迟、无残留**，不产生重复 SMTC 卡片。
+  * 内置 Windhawk 图形设置页（语言白名单、仅罗马音、还原日语中文译名、账号地区、清缓存、诊断日志）。
 
-需要 [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0)：
+### 安装步骤
+1. 下载并安装 [Windhawk](https://windhawk.net/)。
+2. 打开 Windhawk，点击右下角 **Create a new mod**。
+3. 打开 [`windhawk-mod/apple-music-title-scope.wh.cpp`](windhawk-mod/apple-music-title-scope.wh.cpp)，复制全部代码粘贴进编辑器，点击 **Compile mod**。
+4. 重启 Apple Music 桌面端即可生效（在 Windhawk 的 **Details → Settings** 中可随时调整语言白名单，在 **Advanced → Mod logs** 中可查看实时解析日志）。
+
+---
+
+## 方案 B：独立零注入 SMTC 代理程序（`TitleScopeSmtcProxy.exe`）
+
+位于 `src/TitleScope.Core` 与 `src/TitleScope.SmtcProxy`（C# / .NET 8 WinForms 托盘程序），适合不希望安装 Windhawk 的场景：
+* 监听 Apple Music SMTC 会话并发布一个独立的 `TitleScopeSmtcProxy` 虚拟会话。
+* 从 **Actions → Build Windows SMTC Proxy & Windhawk Mod** 下载 `TitleScopeSmtcProxy.exe`，或在 Windows 上执行：
 
 ```powershell
-# 运行核心策略单元测试
 dotnet test tests\TitleScope.Core.Tests\TitleScope.Core.Tests.csproj -c Release
-
-# 打包单文件可执行程序（无需目标机器预装 .NET 运行时）
 dotnet publish src\TitleScope.SmtcProxy\TitleScope.SmtcProxy.csproj `
   -c Release -r win-x64 --self-contained true `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -o publish\win-x64
 ```
-
-生成文件位于 `publish\win-x64\TitleScopeSmtcProxy.exe`。
