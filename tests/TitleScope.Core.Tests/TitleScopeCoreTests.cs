@@ -206,6 +206,27 @@ public sealed class TitleScopeCoreTests
     }
 
     [Fact]
+    public async Task Engine_PrefersJapaneseOverEnglish_ForRomajiTrackWithChineseArtistNameNoIsrc()
+    {
+        var fakeResolver = new FakeCatalogResolver(
+            accountSong: new CatalogSongInfo("1465208771", "Tabun Kaze", "sakanaction", "834.194", ["Rock"], null, 273000),
+            localizedByLang: new Dictionary<string, CatalogSongInfo>
+            {
+                ["en-US"] = new("1465208771", "Tabun Kaze", "sakanaction", "834.194", ["Rock"], null, 273000),
+                ["ja-JP"] = new("1465208771", "多分、風。", "サカナクション", "834.194", ["Rock"], null, 273000)
+            });
+
+        var engine = new TitleCorrectionEngine(ScopeConfig.Defaults(), new TitleCorrectionCache(), fakeResolver);
+        var raw = new RawSmtcTrack("Tabun Kaze", "鱼韵", "834.194", "鱼韵", [], TimeSpan.FromSeconds(273));
+
+        var result = await engine.ResolveAsync(raw);
+        Assert.Equal(CorrectionStatus.Resolved, result.Status);
+        Assert.Equal("多分、風。", result.EffectiveTitle);
+        Assert.Equal("サカナクション", result.EffectiveArtist);
+        Assert.Equal("ja-JP", result.ResolvedLanguage);
+    }
+
+    [Fact]
     public void Cache_PrunesDisallowedLanguages_WhenConfigChanges()
     {
         var cache = new TitleCorrectionCache();

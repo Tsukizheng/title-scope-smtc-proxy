@@ -195,6 +195,37 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
                 .ConfigureAwait(false);
         }
 
+        // Regional catalog IDs sometimes differ between storefronts (e.g. US vs JP editions of the same EP).
+        // If both ID and ISRC lookup returned nothing, search the target storefront directly and match by duration.
+        if (result is null && !string.IsNullOrWhiteSpace(accountSong.Title))
+        {
+            var searchTerm = string.IsNullOrWhiteSpace(accountSong.Artist)
+                ? accountSong.Title
+                : $"{StripParentheticalNoise(accountSong.Title)} {accountSong.Artist}";
+            var probeTrack = new RawSmtcTrack(
+                accountSong.Title,
+                accountSong.Artist,
+                accountSong.AlbumTitle,
+                accountSong.Artist,
+                accountSong.Genres,
+                accountSong.TrackTimeMillis.HasValue ? TimeSpan.FromMilliseconds(accountSong.TrackTimeMillis.Value) : null);
+
+            List<CatalogSongInfo> targetCandidates = [];
+            if (config.EnableAppleMusicWebCatalogApi)
+            {
+                targetCandidates = await SearchWebCatalogAsync(searchTerm, targetStorefront, targetLanguage, 8, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            if (targetCandidates.Count == 0)
+            {
+                targetCandidates = await SearchItunesAsync(searchTerm, targetStorefront, itunesLang, 8, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            result = SelectBestCandidate(probeTrack, targetCandidates, Log);
+        }
+
         return result;
     }
 

@@ -188,24 +188,16 @@ public sealed class TitleCorrectionEngine
             return knownArtistLang;
         }
 
-        // 3. Album / artist heuristic inference.
+        // 3. Album / artist heuristic inference (only guesses en-US for explicit Western markers like middot/乐队 or Han title + Latin artist).
         var albumInferred = config.InferAlbumOriginalLanguage(genres, normalized.Title, normalized.Artist);
         if (!string.IsNullOrWhiteSpace(albumInferred))
         {
             return albumInferred;
         }
 
-        // 4. Pure Latin title/artist without CJK genre when Japanese or Korean is enabled:
-        // If account storefront returned a non-CJK/Western genre and title/artist is Chinese-localized, probe en-US.
-        var primaryGenre = genres.FirstOrDefault();
-        if (config.ShouldProbeEnglishCandidate(normalized.Title, normalized.Artist, primaryGenre, false)
-            && (ScopeConfig.ContainsHan(normalized.Title) || ScopeConfig.ContainsHan(normalized.Artist)))
-        {
-            return "en-US";
-        }
-
-        // 5. Fallback for pure-Latin romaji tracks when ISRC wasn't available (e.g. web API disabled):
-        // If Japanese is allowed and no explicit non-Japanese CJK genre is present, allow probing ja-JP.
+        // 4. Fallback for pure-Latin romaji tracks when ISRC wasn't available (e.g. web API disabled):
+        // If Japanese is allowed and no explicit Chinese/Korean genre is present, probe ja-JP first
+        // (avoids misclassifying Japanese bands with Chinese names like "Tabun Kaze - 鱼韵" as en-US).
         if (config.AllowJapanese
             && !ScopeConfig.ContainsCjkKanaOrHangul(accountSong.Title)
             && !genres.Any(ScopeConfig.IsChineseOrKoreanGenre))
