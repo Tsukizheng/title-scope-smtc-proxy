@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using TitleScope.Core;
 using Windows.Media;
 using Windows.Media.Control;
@@ -41,6 +42,12 @@ public sealed class SmtcProxyService : IDisposable
 
     private RawSmtcTrack? _lastRawTrack;
     private CorrectionResult? _lastResult;
+    private RandomAccessStreamReference? _latestThumbnailRef;
+    private string? _latestThumbnailHash;
+    private string _publishedTitle = string.Empty;
+    private string _publishedArtist = string.Empty;
+    private string _publishedAlbum = string.Empty;
+    private string _publishedAlbumArtist = string.Empty;
     private string _sourceAppId = string.Empty;
     private GlobalSystemMediaTransportControlsSessionPlaybackStatus _lastPlaybackStatus =
         GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed;
@@ -307,8 +314,9 @@ public sealed class SmtcProxyService : IDisposable
             return;
         }
 
-        // Apple Music often fires MediaPropertiesChanged 2-3 times in rapid succession for the same track,
-        // sometimes dropping EndTime to 0 on the second event. Preserve the valid duration and skip redundant work.
+        // Apple Music often fires MediaPropertiesChanged 2-3 times in rapid succession for the same track:
+        // e.g. first with title/artist (and null or stale thumbnail), then 200-1000ms later with the new cover art.
+        // Always refresh the thumbnail immediately if its content changed, without cancelling in-flight title resolution.
         var prevRaw = _lastRawTrack;
         if (!forceRefresh && prevRaw is not null)
         {
@@ -318,6 +326,8 @@ public sealed class SmtcProxyService : IDisposable
                             && string.Equals(prevNorm.AlbumTitle, normalized.AlbumTitle, StringComparison.Ordinal);
             if (sameTrack)
             {
+                await RefreshThumbnailIfChangedAsync(props.Thumbnail).ConfigureAwait(false);
+
                 if (!duration.HasValue && prevRaw.Duration.HasValue)
                 {
                     // Duplicate event with missing duration: keep the earlier resolution running.
@@ -326,7 +336,7 @@ public sealed class SmtcProxyService : IDisposable
 
                 if (duration.HasValue == prevRaw.Duration.HasValue)
                 {
-                    // Identical duplicate event: skip re-triggering.
+                    // Identical duplicate event (cover art already refreshed above): skip re-triggering resolution.
                     return;
                 }
             }
@@ -349,19 +359,24 @@ public sealed class SmtcProxyService : IDisposable
 
         Log($"[SMTC] 收到曲目: title=\"{normalized.Title}\", artist=\"{normalized.Artist}\", album=\"{normalized.AlbumTitle}\", dur={(duration.HasValue ? $"{(int)duration.Value.TotalSeconds}s" : "未知")}");
 
-        var thumbnailRef = await ToConcreteThumbnailAsync(props.Thumbnail).ConfigureAwait(false);
+        var (thumbnailRef, thumbnailHash) = await ReadThumbnailAsync(props.Thumbnail).ConfigureAwait(false);
         if (generation != Volatile.Read(ref _trackGeneration) || _disposed)
         {
             return;
         }
 
+        _latestThumbnailRef = thumbnailRef;
+        _latestThumbnailHash = thumbnailHash;
+
         // Publish immediately with normalized info so Lyricify reacts to track switches with zero delay.
+        // Clear thumbnail if null on a new track so the previous song's cover does not linger.
         PublishToProxySmtc(
             normalized.Title,
             normalized.Artist,
             normalized.AlbumTitle,
             normalized.AlbumArtist,
-            thumbnailRef);
+            thumbnailRef,
+            clearThumbnailIfNull: true);
         SyncPlaybackInfoFromSource(session);
         SyncTimelineFromSource();
 
@@ -383,12 +398,14 @@ public sealed class SmtcProxyService : IDisposable
             _lastResult = result;
             if (result.WasModified)
             {
+                // Use _latestThumbnailRef in case Apple Music delivered the new cover while ResolveAsync was in flight.
                 PublishToProxySmtc(
                     result.EffectiveTitle,
                     result.EffectiveArtist,
                     result.EffectiveAlbumTitle,
                     result.EffectiveArtist,
-                    thumbnailRef);
+                    _latestThumbnailRef,
+                    clearThumbnailIfNull: false);
                 Log($"[修正成功] {normalized.Title} - {normalized.Artist}  ==>  {result.EffectiveTitle} - {result.EffectiveArtist} ({result.ResolvedLanguage}, {result.Status})");
             }
             else
@@ -408,29 +425,68 @@ public sealed class SmtcProxyService : IDisposable
         }
     }
 
-    private static async Task<RandomAccessStreamReference?> ToConcreteThumbnailAsync(IRandomAccessStreamReference? thumbnail)
+    private async Task RefreshThumbnailIfChangedAsync(IRandomAccessStreamReference? thumbnail)
+    {
+        if (thumbnail is null || _disposed)
+        {
+            return;
+        }
+
+        var (thumbRef, thumbHash) = await ReadThumbnailAsync(thumbnail).ConfigureAwait(false);
+        if (thumbRef is null || _disposed)
+        {
+            return;
+        }
+
+        if (!string.Equals(thumbHash, _latestThumbnailHash, StringComparison.Ordinal))
+        {
+            _latestThumbnailRef = thumbRef;
+            _latestThumbnailHash = thumbHash;
+            PublishToProxySmtc(
+                _publishedTitle,
+                _publishedArtist,
+                _publishedAlbum,
+                _publishedAlbumArtist,
+                thumbRef,
+                clearThumbnailIfNull: false);
+        }
+    }
+
+    private static async Task<(RandomAccessStreamReference? StreamRef, string? Hash)> ReadThumbnailAsync(IRandomAccessStreamReference? thumbnail)
     {
         if (thumbnail is null)
         {
-            return null;
-        }
-
-        if (thumbnail is RandomAccessStreamReference directRef)
-        {
-            return directRef;
+            return (null, null);
         }
 
         try
         {
             using var sourceStream = await thumbnail.OpenReadAsync();
-            var memoryStream = new InMemoryRandomAccessStream();
-            await RandomAccessStream.CopyAsync(sourceStream, memoryStream);
-            memoryStream.Seek(0);
-            return RandomAccessStreamReference.CreateFromStream(memoryStream);
+            using var netStream = sourceStream.AsStreamForRead();
+            using var ms = new MemoryStream();
+            await netStream.CopyToAsync(ms).ConfigureAwait(false);
+            var bytes = ms.ToArray();
+            if (bytes.Length == 0)
+            {
+                return (null, null);
+            }
+
+            var hash = Convert.ToHexString(SHA256.HashData(bytes));
+            var winrtStream = new InMemoryRandomAccessStream();
+            using (var writer = new DataWriter(winrtStream.GetOutputStreamAt(0)))
+            {
+                writer.WriteBytes(bytes);
+                await writer.StoreAsync();
+                await writer.FlushAsync();
+                writer.DetachStream();
+            }
+
+            winrtStream.Seek(0);
+            return (RandomAccessStreamReference.CreateFromStream(winrtStream), hash);
         }
         catch
         {
-            return null;
+            return (null, null);
         }
     }
 
@@ -439,7 +495,8 @@ public sealed class SmtcProxyService : IDisposable
         string artist,
         string albumTitle,
         string albumArtist,
-        RandomAccessStreamReference? thumbnail)
+        RandomAccessStreamReference? thumbnail,
+        bool clearThumbnailIfNull)
     {
         if (_disposed)
         {
@@ -448,16 +505,25 @@ public sealed class SmtcProxyService : IDisposable
 
         try
         {
+            _publishedTitle = title ?? string.Empty;
+            _publishedArtist = artist ?? string.Empty;
+            _publishedAlbum = albumTitle ?? string.Empty;
+            _publishedAlbumArtist = albumArtist ?? string.Empty;
+
             _proxySmtc.IsEnabled = true;
             var updater = _proxySmtc.DisplayUpdater;
             updater.Type = MediaPlaybackType.Music;
-            updater.MusicProperties.Title = title ?? string.Empty;
-            updater.MusicProperties.Artist = artist ?? string.Empty;
-            updater.MusicProperties.AlbumTitle = albumTitle ?? string.Empty;
-            updater.MusicProperties.AlbumArtist = albumArtist ?? string.Empty;
+            updater.MusicProperties.Title = _publishedTitle;
+            updater.MusicProperties.Artist = _publishedArtist;
+            updater.MusicProperties.AlbumTitle = _publishedAlbum;
+            updater.MusicProperties.AlbumArtist = _publishedAlbumArtist;
             if (thumbnail is not null)
             {
                 updater.Thumbnail = thumbnail;
+            }
+            else if (clearThumbnailIfNull)
+            {
+                updater.Thumbnail = null;
             }
 
             updater.Update();
