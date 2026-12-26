@@ -37,4 +37,4 @@ dotnet publish src\TitleScope.SmtcProxy\TitleScope.SmtcProxy.csproj `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -o publish\win-x64
 ```
-* 在SMTC监听软件中选择TitleScopeSmtcProxy.exe。
+* 在 SMTC 监听软件中选择 `TitleScopeSmtcProxy.exe`。
