@@ -65,7 +65,8 @@ public sealed record CorrectionResult(
 /// </summary>
 public static class AppleMusicSmtcNormalizer
 {
-    private static readonly string[] ArtistAlbumSeparators = [" — ", " \u2014 ", " – ", " \u2013 "];
+    private const string EmDashSep = " \u2014 ";
+    private const string EnDashSep = " \u2013 ";
 
     public static RawSmtcTrack Normalize(RawSmtcTrack raw, bool splitArtistAlbumDash)
     {
@@ -76,19 +77,30 @@ public static class AppleMusicSmtcNormalizer
 
         if (splitArtistAlbumDash && !string.IsNullOrEmpty(artist))
         {
-            foreach (var sep in ArtistAlbumSeparators)
+            // Apple Music on Windows consistently formats SMTC Artist as "Artist — Album" (em-dash).
+            // Always split on em-dash even when AlbumTitle is already populated with a slightly different suffix (e.g. "- Single" / "- EP").
+            var emIdx = artist.IndexOf(EmDashSep, StringComparison.Ordinal);
+            if (emIdx > 0 && emIdx + EmDashSep.Length < artist.Length)
             {
-                var idx = artist.IndexOf(sep, StringComparison.Ordinal);
-                if (idx > 0 && idx + sep.Length < artist.Length)
+                var leftArtist = artist[..emIdx].Trim();
+                var rightAlbum = artist[(emIdx + EmDashSep.Length)..].Trim();
+                artist = leftArtist;
+                if (string.IsNullOrEmpty(album))
                 {
-                    var leftArtist = artist[..idx].Trim();
-                    var rightAlbum = artist[(idx + sep.Length)..].Trim();
-
-                    // Apple Music Windows commonly outputs "Artist — Album" with empty AlbumTitle,
-                    // or with AlbumTitle duplicating the right-hand side.
+                    album = rightAlbum;
+                }
+            }
+            else
+            {
+                var enIdx = artist.IndexOf(EnDashSep, StringComparison.Ordinal);
+                if (enIdx > 0 && enIdx + EnDashSep.Length < artist.Length)
+                {
+                    var leftArtist = artist[..enIdx].Trim();
+                    var rightAlbum = artist[(enIdx + EnDashSep.Length)..].Trim();
                     if (string.IsNullOrEmpty(album)
                         || string.Equals(album, rightAlbum, StringComparison.OrdinalIgnoreCase)
-                        || album.Contains(rightAlbum, StringComparison.OrdinalIgnoreCase))
+                        || album.Contains(rightAlbum, StringComparison.OrdinalIgnoreCase)
+                        || rightAlbum.Contains(album, StringComparison.OrdinalIgnoreCase))
                     {
                         artist = leftArtist;
                         if (string.IsNullOrEmpty(album))
@@ -96,8 +108,6 @@ public static class AppleMusicSmtcNormalizer
                             album = rightAlbum;
                         }
                     }
-
-                    break;
                 }
             }
         }

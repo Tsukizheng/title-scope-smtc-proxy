@@ -312,6 +312,8 @@ public sealed class SmtcProxyService : IDisposable
         var normalized = AppleMusicSmtcNormalizer.Normalize(rawTrack, _engine.Config.NormalizeAppleMusicArtistField);
         _lastRawTrack = rawTrack;
 
+        Log($"[SMTC] 收到曲目: title=\"{normalized.Title}\", artist=\"{normalized.Artist}\", album=\"{normalized.AlbumTitle}\", dur={(duration.HasValue ? $"{(int)duration.Value.TotalSeconds}s" : "未知")}");
+
         var thumbnailRef = await ToConcreteThumbnailAsync(props.Thumbnail).ConfigureAwait(false);
         if (generation != Volatile.Read(ref _trackGeneration) || _disposed)
         {
@@ -626,6 +628,8 @@ public sealed class SmtcProxyService : IDisposable
     {
         StatusChanged?.Invoke(GetSnapshot());
     }
+
+    public void LogExternal(string message) => Log(message);
 
     private void Log(string message)
     {

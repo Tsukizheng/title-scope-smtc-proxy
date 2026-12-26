@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
@@ -31,7 +32,8 @@ public interface IAppleCatalogResolver
 
 /// <summary>
 /// Resolves Apple Music catalog identities and original-region track names using
-/// public iTunes Search/Lookup APIs and (optionally) Apple Music's public web catalog API for ISRC/genres.
+/// Apple Music's public web catalog API (preferred, includes ISRC & localized search)
+/// with automatic fallback to public iTunes Search/Lookup APIs.
 /// </summary>
 public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
 {
@@ -41,6 +43,8 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
     private DateTimeOffset _tokenExpiresAt = DateTimeOffset.MinValue;
     private DateTimeOffset _tokenRetryAfter = DateTimeOffset.MinValue;
 
+    public event Action<string>? DiagnosticLog;
+
     public AppleCatalogResolver(HttpClient? httpClient = null)
     {
         _http = httpClient ?? CreateDefaultHttpClient();
@@ -48,9 +52,15 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
 
     public static HttpClient CreateDefaultHttpClient()
     {
-        var client = new HttpClient
+        var handler = new SocketsHttpHandler
         {
-            Timeout = TimeSpan.FromSeconds(10)
+            UseProxy = true,
+            AutomaticDecompression = DecompressionMethods.All,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+        };
+        var client = new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromSeconds(12)
         };
         client.DefaultRequestHeaders.UserAgent.ParseAdd(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
@@ -63,25 +73,61 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
         CancellationToken cancellationToken = default)
     {
         var storefront = config.GetNormalizedStorefront();
-        var query = string.IsNullOrWhiteSpace(track.Artist)
-            ? track.Title
-            : $"{track.Title} {track.Artist}";
+        var (webLang, itunesLang) = DefaultLanguageForStorefront(storefront);
 
-        var candidates = await SearchItunesAsync(query, storefront, null, 10, cancellationToken).ConfigureAwait(false);
-        if (candidates.Count == 0 && !string.IsNullOrWhiteSpace(track.Title))
+        var cleanTitle = StripParentheticalNoise(track.Title);
+        var query = string.IsNullOrWhiteSpace(track.Artist)
+            ? cleanTitle
+            : $"{cleanTitle} {track.Artist}";
+
+        // 1. Prefer Apple Music Web Catalog Search: exact localized titles + ISRC + full genres in one call.
+        if (config.EnableAppleMusicWebCatalogApi)
         {
-            candidates = await SearchItunesAsync(track.Title, storefront, null, 10, cancellationToken).ConfigureAwait(false);
+            var webCandidates = await SearchWebCatalogAsync(query, storefront, webLang, 10, cancellationToken)
+                .ConfigureAwait(false);
+            if (webCandidates.Count == 0 && !string.IsNullOrWhiteSpace(cleanTitle) && cleanTitle != query)
+            {
+                webCandidates = await SearchWebCatalogAsync(cleanTitle, storefront, webLang, 10, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+
+            var webBest = SelectBestCandidate(track, webCandidates, Log);
+            if (webBest is not null)
+            {
+                Log($"[Catalog] Web API 命中: id={webBest.TrackId}, title=\"{webBest.Title}\", artist=\"{webBest.Artist}\", isrc={webBest.Isrc ?? "-"}");
+                return webBest;
+            }
         }
 
-        var best = SelectBestCandidate(track, candidates);
+        // 2. Fallback to public iTunes Search API (try localized lang, then default, then us, then title-only).
+        var candidates = await SearchItunesAsync(query, storefront, itunesLang, 10, cancellationToken).ConfigureAwait(false);
+        if (candidates.Count == 0 && !string.IsNullOrWhiteSpace(itunesLang))
+        {
+            candidates = await SearchItunesAsync(query, storefront, null, 10, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (candidates.Count == 0 && !string.IsNullOrWhiteSpace(cleanTitle) && cleanTitle != query)
+        {
+            candidates = await SearchItunesAsync(cleanTitle, storefront, itunesLang, 10, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (candidates.Count == 0 && !string.Equals(storefront, "us", StringComparison.OrdinalIgnoreCase))
+        {
+            candidates = await SearchItunesAsync(query, "us", "en_us", 10, cancellationToken).ConfigureAwait(false);
+        }
+
+        var best = SelectBestCandidate(track, candidates, Log);
         if (best is null)
         {
+            Log($"[Catalog] 未找到匹配曲目: query=\"{query}\", storefront={storefront}, candidates={candidates.Count}");
             return null;
         }
 
-        if (config.EnableAppleMusicWebCatalogApi)
+        Log($"[Catalog] iTunes 命中: id={best.TrackId}, title=\"{best.Title}\", artist=\"{best.Artist}\"");
+
+        if (config.EnableAppleMusicWebCatalogApi && string.IsNullOrWhiteSpace(best.Isrc))
         {
-            var enriched = await TryFetchWebCatalogByIdAsync(storefront, best.TrackId, null, cancellationToken).ConfigureAwait(false);
+            var enriched = await TryFetchWebCatalogByIdAsync(storefront, best.TrackId, webLang, cancellationToken).ConfigureAwait(false);
             if (enriched is not null)
             {
                 var mergedGenres = enriched.Genres.Count > 0 ? enriched.Genres : best.Genres;
@@ -142,6 +188,75 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
         return result;
     }
 
+    private async Task<List<CatalogSongInfo>> SearchWebCatalogAsync(
+        string term,
+        string storefront,
+        string? language,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        var token = await GetPublicWebTokenAsync(cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return [];
+        }
+
+        var url = $"https://amp-api.music.apple.com/v1/catalog/{Uri.EscapeDataString(storefront)}/search?term={Uri.EscapeDataString(term)}&types=songs&limit={limit}";
+        if (!string.IsNullOrWhiteSpace(language))
+        {
+            url += $"&l={Uri.EscapeDataString(language)}";
+        }
+
+        try
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            req.Headers.TryAddWithoutValidation("Origin", "https://music.apple.com");
+            req.Headers.TryAddWithoutValidation("Referer", "https://music.apple.com/");
+
+            using var resp = await _http.SendAsync(req, cancellationToken).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                Log($"[Catalog] Web Search HTTP {(int)resp.StatusCode} ({storefront}, term=\"{term}\")");
+                if ((int)resp.StatusCode == 401)
+                {
+                    _cachedWebToken = null;
+                    _tokenExpiresAt = DateTimeOffset.MinValue;
+                }
+
+                return [];
+            }
+
+            await using var stream = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
+            if (doc.RootElement.TryGetProperty("results", out var results)
+                && results.TryGetProperty("songs", out var songs)
+                && songs.TryGetProperty("data", out var data)
+                && data.ValueKind == JsonValueKind.Array)
+            {
+                var list = new List<CatalogSongInfo>();
+                foreach (var item in data.EnumerateArray())
+                {
+                    var parsed = ParseWebCatalogSong(item);
+                    if (parsed is not null)
+                    {
+                        list.Add(parsed);
+                    }
+                }
+
+                Log($"[Catalog] Web Search 返回 {list.Count} 条候选 ({storefront}, term=\"{term}\")");
+                return list;
+            }
+
+            return [];
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log($"[Catalog] Web Search 异常: {ex.Message}");
+            return [];
+        }
+    }
+
     private async Task<List<CatalogSongInfo>> SearchItunesAsync(
         string term,
         string country,
@@ -160,15 +275,19 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
             using var response = await _http.GetAsync(url, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
+                Log($"[Catalog] iTunes Search HTTP {(int)response.StatusCode} ({country}, term=\"{term}\")");
                 return [];
             }
 
             await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
             using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken).ConfigureAwait(false);
-            return ParseItunesResults(doc.RootElement);
+            var list = ParseItunesResults(doc.RootElement);
+            Log($"[Catalog] iTunes Search 返回 {list.Count} 条候选 ({country}, lang={lang ?? "default"}, term=\"{term}\")");
+            return list;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            Log($"[Catalog] iTunes Search 异常: {ex.Message}");
             return [];
         }
     }
@@ -185,6 +304,7 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
             using var response = await _http.GetAsync(url, cancellationToken).ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
+                Log($"[Catalog] iTunes Lookup HTTP {(int)response.StatusCode} (id={trackId}, {country})");
                 return null;
             }
 
@@ -193,8 +313,9 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
             var list = ParseItunesResults(doc.RootElement);
             return list.FirstOrDefault();
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            Log($"[Catalog] iTunes Lookup 异常: {ex.Message}");
             return null;
         }
     }
@@ -318,55 +439,60 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
                 return null;
             }
 
-            var item = data[0];
-            var id = GetString(item, "id");
-            if (!item.TryGetProperty("attributes", out var attrs) || attrs.ValueKind != JsonValueKind.Object)
-            {
-                return null;
-            }
-
-            var title = GetString(attrs, "name");
-            var artist = GetString(attrs, "artistName");
-            var album = GetString(attrs, "albumName");
-            var isrc = GetString(attrs, "isrc");
-            long? durationMs = attrs.TryGetProperty("durationInMillis", out var durEl) && durEl.ValueKind == JsonValueKind.Number
-                ? durEl.GetInt64()
-                : null;
-
-            var genres = new List<string>();
-            if (attrs.TryGetProperty("genreNames", out var genresEl) && genresEl.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var g in genresEl.EnumerateArray())
-                {
-                    if (g.ValueKind == JsonValueKind.String)
-                    {
-                        var gs = g.GetString();
-                        if (!string.IsNullOrWhiteSpace(gs))
-                        {
-                            genres.Add(gs);
-                        }
-                    }
-                }
-            }
-
-            if (string.IsNullOrWhiteSpace(title))
-            {
-                return null;
-            }
-
-            return new CatalogSongInfo(
-                id,
-                title,
-                artist,
-                album,
-                genres,
-                string.IsNullOrWhiteSpace(isrc) ? null : isrc,
-                durationMs);
+            return ParseWebCatalogSong(data[0]);
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log($"[Catalog] Web Catalog 请求异常: {ex.Message}");
+            return null;
+        }
+    }
+
+    private static CatalogSongInfo? ParseWebCatalogSong(JsonElement item)
+    {
+        var id = GetString(item, "id");
+        if (!item.TryGetProperty("attributes", out var attrs) || attrs.ValueKind != JsonValueKind.Object)
         {
             return null;
         }
+
+        var title = GetString(attrs, "name");
+        var artist = GetString(attrs, "artistName");
+        var album = GetString(attrs, "albumName");
+        var isrc = GetString(attrs, "isrc");
+        long? durationMs = attrs.TryGetProperty("durationInMillis", out var durEl) && durEl.ValueKind == JsonValueKind.Number
+            ? durEl.GetInt64()
+            : null;
+
+        var genres = new List<string>();
+        if (attrs.TryGetProperty("genreNames", out var genresEl) && genresEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var g in genresEl.EnumerateArray())
+            {
+                if (g.ValueKind == JsonValueKind.String)
+                {
+                    var gs = g.GetString();
+                    if (!string.IsNullOrWhiteSpace(gs))
+                    {
+                        genres.Add(gs);
+                    }
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(title) || string.IsNullOrWhiteSpace(id))
+        {
+            return null;
+        }
+
+        return new CatalogSongInfo(
+            id,
+            title,
+            artist,
+            album,
+            genres,
+            string.IsNullOrWhiteSpace(isrc) ? null : isrc,
+            durationMs);
     }
 
     private async Task<string?> GetPublicWebTokenAsync(CancellationToken cancellationToken)
@@ -400,6 +526,7 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
             var jsMatch = IndexJsRegex().Match(html);
             if (!jsMatch.Success)
             {
+                Log("[Catalog] 未能从 music.apple.com 提取前端 JS 路径，将降级使用 iTunes API");
                 _tokenRetryAfter = now.AddMinutes(10);
                 return null;
             }
@@ -413,16 +540,19 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
             var jwtMatch = JwtRegex().Match(jsContent);
             if (!jwtMatch.Success)
             {
+                Log("[Catalog] 未能从 Apple Music JS 提取匿名 Token，将降级使用 iTunes API");
                 _tokenRetryAfter = now.AddMinutes(10);
                 return null;
             }
 
             _cachedWebToken = jwtMatch.Value;
             _tokenExpiresAt = now.AddHours(6);
+            Log("[Catalog] 已获取 Apple Music 网页目录匿名 Token");
             return _cachedWebToken;
         }
-        catch
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            Log($"[Catalog] 获取网页目录 Token 失败（将降级使用 iTunes API）: {ex.Message}");
             _tokenRetryAfter = DateTimeOffset.UtcNow.AddMinutes(5);
             return null;
         }
@@ -432,56 +562,84 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
         }
     }
 
-    internal static CatalogSongInfo? SelectBestCandidate(RawSmtcTrack track, IReadOnlyList<CatalogSongInfo> candidates)
+    public static CatalogSongInfo? SelectBestCandidate(
+        RawSmtcTrack track,
+        IReadOnlyList<CatalogSongInfo> candidates,
+        Action<string>? log = null)
     {
         if (candidates.Count == 0)
         {
             return null;
         }
 
-        var normTitle = NormalizeComparable(track.Title);
+        var normTitle = NormalizeComparable(StripParentheticalNoise(track.Title));
         var normArtist = NormalizeComparable(track.Artist);
-        var normAlbum = NormalizeComparable(track.AlbumTitle);
+        var normAlbum = NormalizeComparable(StripAlbumReleaseSuffix(track.AlbumTitle));
         var targetMs = track.Duration.HasValue && track.Duration.Value.TotalMilliseconds > 1000
             ? (long)track.Duration.Value.TotalMilliseconds
             : (long?)null;
 
+        var trackTitleIsCjk = ScopeConfig.ContainsCjkKanaOrHangul(track.Title);
+        var trackArtistIsCjk = ScopeConfig.ContainsCjkKanaOrHangul(track.Artist);
+
         CatalogSongInfo? best = null;
         var bestScore = int.MinValue;
 
-        foreach (var cand in candidates)
+        for (var i = 0; i < candidates.Count; i++)
         {
+            var cand = candidates[i];
             var score = 0;
-            var cTitle = NormalizeComparable(cand.Title);
+            var positiveSignals = 0;
+
+            var cTitle = NormalizeComparable(StripParentheticalNoise(cand.Title));
             var cArtist = NormalizeComparable(cand.Artist);
-            var cAlbum = NormalizeComparable(cand.AlbumTitle);
+            var cAlbum = NormalizeComparable(StripAlbumReleaseSuffix(cand.AlbumTitle));
+
+            var candTitleIsCjk = ScopeConfig.ContainsCjkKanaOrHangul(cand.Title);
+            var candArtistIsCjk = ScopeConfig.ContainsCjkKanaOrHangul(cand.Artist);
 
             if (cTitle == normTitle && normTitle.Length > 0)
             {
                 score += 60;
+                positiveSignals++;
             }
-            else if (normTitle.Length > 0 && (cTitle.Contains(normTitle, StringComparison.Ordinal) || normTitle.Contains(cTitle, StringComparison.Ordinal)))
+            else if (normTitle.Length > 0 && cTitle.Length > 0
+                     && (cTitle.Contains(normTitle, StringComparison.Ordinal) || normTitle.Contains(cTitle, StringComparison.Ordinal)))
             {
-                score += 30;
+                score += 35;
+                positiveSignals++;
+            }
+            else if (trackTitleIsCjk != candTitleIsCjk)
+            {
+                // Cross-script localized title (e.g. "加州旅馆" vs "Hotel California", or "Yoru ni Kakeru" vs "夜に駆ける"):
+                // Do not heavily penalize; rely on artist, album, duration, and search ranking.
+                score += 0;
             }
             else
             {
-                score -= 40;
+                score -= 30;
             }
 
-            if (normArtist.Length > 0)
+            if (normArtist.Length > 0 && cArtist.Length > 0)
             {
                 if (cArtist == normArtist)
                 {
                     score += 45;
+                    positiveSignals++;
                 }
                 else if (cArtist.Contains(normArtist, StringComparison.Ordinal) || normArtist.Contains(cArtist, StringComparison.Ordinal))
                 {
                     score += 25;
+                    positiveSignals++;
+                }
+                else if (trackArtistIsCjk != candArtistIsCjk)
+                {
+                    // Cross-script localized artist (e.g. "老鹰乐队" vs "Eagles", "ZUTOMAYO" vs "ずっと真夜中でいいのに。").
+                    score += 0;
                 }
                 else
                 {
-                    score -= 20;
+                    score -= 15;
                 }
             }
 
@@ -490,39 +648,99 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
                 if (cAlbum == normAlbum)
                 {
                     score += 25;
+                    positiveSignals++;
                 }
                 else if (cAlbum.Contains(normAlbum, StringComparison.Ordinal) || normAlbum.Contains(cAlbum, StringComparison.Ordinal))
                 {
                     score += 12;
+                    positiveSignals++;
                 }
             }
 
             if (targetMs.HasValue && cand.TrackTimeMillis.HasValue)
             {
                 var diffMs = Math.Abs(targetMs.Value - cand.TrackTimeMillis.Value);
-                if (diffMs <= 2000)
+                if (diffMs <= 2500)
                 {
-                    score += 30;
+                    score += 35;
+                    positiveSignals++;
                 }
                 else if (diffMs <= 5000)
                 {
-                    score += 15;
+                    score += 18;
+                    positiveSignals++;
                 }
-                else if (diffMs >= 15000)
+                else if (diffMs >= 20000)
                 {
-                    score -= 25;
+                    score -= 20;
                 }
             }
 
-            if (score > bestScore)
+            // Apple's search server already ranks localized alias matches near the top.
+            if (i == 0)
+            {
+                score += 15;
+            }
+            else if (i == 1)
+            {
+                score += 8;
+            }
+            else if (i == 2)
+            {
+                score += 4;
+            }
+
+            if (positiveSignals > 0 && score > bestScore)
             {
                 bestScore = score;
                 best = cand;
             }
         }
 
-        // Require a reasonable match threshold so we never bind a completely unrelated song.
-        return bestScore >= 25 ? best : null;
+        if (best is not null && bestScore >= 25)
+        {
+            return best;
+        }
+
+        if (candidates.Count > 0)
+        {
+            var top = candidates[0];
+            log?.Invoke($"[Catalog] 候选未通过匹配阈值 (bestScore={bestScore}): top=\"{top.Title}\" - \"{top.Artist}\" (dur={top.TrackTimeMillis}ms)");
+        }
+
+        return null;
+    }
+
+    private static (string WebLang, string? ItunesLang) DefaultLanguageForStorefront(string storefront) =>
+        storefront.ToLowerInvariant() switch
+        {
+            "cn" => ("zh-Hans-CN", "zh_cn"),
+            "hk" => ("zh-Hant-HK", "zh_hk"),
+            "tw" => ("zh-Hant-TW", "zh_tw"),
+            "jp" => ("ja-JP", "ja_jp"),
+            "kr" => ("ko-KR", "ko_kr"),
+            _ => ("en-US", "en_us")
+        };
+
+    private static string StripParentheticalNoise(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        var cleaned = TrailingFeatRegex().Replace(text, string.Empty).Trim();
+        return cleaned.Length > 0 ? cleaned : text.Trim();
+    }
+
+    private static string StripAlbumReleaseSuffix(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        return AlbumSuffixRegex().Replace(text.Trim(), string.Empty).Trim();
     }
 
     private static string NormalizeComparable(string? text)
@@ -551,9 +769,17 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
             : string.Empty;
     }
 
+    private void Log(string message) => DiagnosticLog?.Invoke(message);
+
     [GeneratedRegex(@"/assets/index[~-][a-zA-Z0-9._-]+\.js", RegexOptions.Compiled)]
     private static partial Regex IndexJsRegex();
 
     [GeneratedRegex(@"eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6[A-Za-z0-9._-]+", RegexOptions.Compiled)]
     private static partial Regex JwtRegex();
+
+    [GeneratedRegex(@"\s*[\(\[（](?:feat\.?|ft\.?|with)\s+[^\)\]）]+[\)\]）]\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex TrailingFeatRegex();
+
+    [GeneratedRegex(@"\s*-\s*(?:Single|EP)\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled)]
+    private static partial Regex AlbumSuffixRegex();
 }

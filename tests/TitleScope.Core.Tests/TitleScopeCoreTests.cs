@@ -67,6 +67,44 @@ public sealed class TitleScopeCoreTests
     }
 
     [Fact]
+    public void AppleMusicSmtcNormalizer_SplitsArtistEmDashEvenWhenAlbumHasSuffixMismatch()
+    {
+        var raw = new RawSmtcTrack(
+            "Yoru ni Kakeru",
+            "YOASOBI — THE BOOK - EP",
+            "THE BOOK",
+            "",
+            [],
+            TimeSpan.FromSeconds(261));
+
+        var normalized = AppleMusicSmtcNormalizer.Normalize(raw, splitArtistAlbumDash: true);
+        Assert.Equal("YOASOBI", normalized.Artist);
+        Assert.Equal("THE BOOK", normalized.AlbumTitle);
+    }
+
+    [Fact]
+    public void SelectBestCandidate_MatchesCrossScriptLocalizedTitles()
+    {
+        var westernTrack = new RawSmtcTrack("加州旅馆", "老鹰乐队", "加州旅馆", "老鹰乐队", [], TimeSpan.FromSeconds(391));
+        var westernCandidates = new List<CatalogSongInfo>
+        {
+            new("635770205", "Hotel California", "Eagles", "Hotel California", ["Rock"], "USEE19900012", 391376)
+        };
+        var matchedWestern = AppleCatalogResolver.SelectBestCandidate(westernTrack, westernCandidates);
+        Assert.NotNull(matchedWestern);
+        Assert.Equal("635770205", matchedWestern!.TrackId);
+
+        var jpTrack = new RawSmtcTrack("Yoru ni Kakeru", "YOASOBI", "THE BOOK", "YOASOBI", [], TimeSpan.FromSeconds(261));
+        var jpCandidates = new List<CatalogSongInfo>
+        {
+            new("1542614286", "夜に駆ける", "YOASOBI", "THE BOOK", ["J-Pop"], "JPXS01900001", 261000)
+        };
+        var matchedJp = AppleCatalogResolver.SelectBestCandidate(jpTrack, jpCandidates);
+        Assert.NotNull(matchedJp);
+        Assert.Equal("1542614286", matchedJp!.TrackId);
+    }
+
+    [Fact]
     public async Task Engine_ResolvesJapaneseRomaji_AndHitsCache()
     {
         var fakeResolver = new FakeCatalogResolver(

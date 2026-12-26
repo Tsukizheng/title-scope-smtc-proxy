@@ -30,6 +30,7 @@ internal static class Program
         var resolver = new AppleCatalogResolver();
         var engine = new TitleCorrectionEngine(config, cache, resolver);
         var service = new SmtcProxyService(engine);
+        resolver.DiagnosticLog += service.LogExternal;
 
         var form = new MainForm(dataDirectory, config, service);
         var startMinimized = config.StartMinimized
