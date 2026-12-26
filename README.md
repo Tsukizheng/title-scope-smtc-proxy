@@ -1,6 +1,6 @@
 # TitleScope for Windows Apple Music（SMTC 原地区标题增强）
 
-将 Android 版 AM++ 插件 [title-scope-plugin](https://github.com/Tsukizheng/title-scope-plugin) 的**原地区歌曲名/艺人名修正策略**移植到 Windows 版 Apple Music。
+将 Android 版 AM++ (https://github.com/Zennmn/AM-plus-plus)) 的**原地区歌曲名/艺人名修正策略**移植到 Windows 版 Apple Music。
 
 本仓库提供两种使用方案：
 
@@ -10,9 +10,9 @@
 
 文件位置：[`windhawk-mod/apple-music-title-scope.wh.cpp`](windhawk-mod/apple-music-title-scope.wh.cpp)
 
-* **工作原理**：在 `AppleMusic.exe` 进程内 Hook WinRT `ISystemMediaTransportControlsDisplayUpdater::Update`，原地改写 Apple Music 自己发出的歌名、艺人名与专辑名；同时只读观察 `UpdateTimelineProperties` 获取曲目时长，**完全不修改原生封面与时间戳**。
+* **工作原理**：在 `AppleMusic.exe` 进程内 Hook WinRT `ISystemMediaTransportControlsDisplayUpdater::Update`，原地改写 Apple Music 自己发出的歌名、艺人名与专辑名；同时只读观察 `UpdateTimelineProperties` 获取曲目时长，**不修改原生封面与时间戳**。
 * **核心优势**：
-  * **100% 保留 Apple Music 原生 `SourceAppUserModelId`**，Lyricify / AMLL 等软件针对桌面端 Apple Music 的时间戳补偿与专属优化全部自动生效。
+  * **保留 Apple Music 原生 `SourceAppUserModelId`**，Lyricify / LyricsBlossom 等软件针对桌面端 Apple Music 的时间戳补偿与专属优化全部自动生效。
   * **封面零延迟、无残留**，不产生重复 SMTC 卡片。
   * 内置 Windhawk 图形设置页（语言白名单、仅罗马音、还原日语中文译名、账号地区、清缓存、诊断日志）。
 
@@ -37,3 +37,4 @@ dotnet publish src\TitleScope.SmtcProxy\TitleScope.SmtcProxy.csproj `
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
   -o publish\win-x64
 ```
+* 在SMTC监听软件中选择TitleScopeSmtcProxy.exe。
