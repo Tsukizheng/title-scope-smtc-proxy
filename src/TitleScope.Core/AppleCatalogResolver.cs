@@ -99,7 +99,7 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
             }
         }
 
-        // 2. Fallback to public iTunes Search API (try localized lang, then default, then us, then title-only).
+        // 2. Fallback to public iTunes Search API (try localized lang, then default, then title-only, then us, then jp).
         var candidates = await SearchItunesAsync(query, storefront, itunesLang, 10, cancellationToken).ConfigureAwait(false);
         if (candidates.Count == 0 && !string.IsNullOrWhiteSpace(itunesLang))
         {
@@ -114,6 +114,16 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
         if (candidates.Count == 0 && !string.Equals(storefront, "us", StringComparison.OrdinalIgnoreCase))
         {
             candidates = await SearchItunesAsync(query, "us", "en_us", 10, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (candidates.Count == 0 && config.AllowJapanese && !string.Equals(storefront, "jp", StringComparison.OrdinalIgnoreCase))
+        {
+            candidates = await SearchItunesAsync(query, "jp", "ja_jp", 10, cancellationToken).ConfigureAwait(false);
+            if (candidates.Count == 0 && !string.IsNullOrWhiteSpace(track.Artist) && track.Duration.HasValue)
+            {
+                // When romaji/English song title isn't indexed in JP iTunes, search artist's tracks and match by exact duration.
+                candidates = await SearchItunesAsync(track.Artist, "jp", "ja_jp", 25, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         var best = SelectBestCandidate(track, candidates, Log);
@@ -523,32 +533,68 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
             }
 
             var html = await _http.GetStringAsync("https://music.apple.com/us/browse", cancellationToken).ConfigureAwait(false);
-            var jsMatch = IndexJsRegex().Match(html);
-            if (!jsMatch.Success)
+            var jsMatches = IndexJsRegex().Matches(html);
+            var jsPaths = new List<string>();
+            foreach (Match m in jsMatches)
+            {
+                if (m.Success && !jsPaths.Contains(m.Value, StringComparer.Ordinal))
+                {
+                    jsPaths.Add(m.Value);
+                }
+            }
+
+            if (jsPaths.Count == 0)
+            {
+                // Fallback: look for any /assets/*.js module script referenced in HTML.
+                foreach (Match m in AnyAssetJsRegex().Matches(html))
+                {
+                    if (m.Success && !jsPaths.Contains(m.Value, StringComparer.Ordinal))
+                    {
+                        jsPaths.Add(m.Value);
+                        if (jsPaths.Count >= 5)
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (jsPaths.Count == 0)
             {
                 Log("[Catalog] 未能从 music.apple.com 提取前端 JS 路径，将降级使用 iTunes API");
                 _tokenRetryAfter = now.AddMinutes(10);
                 return null;
             }
 
-            var jsPath = jsMatch.Value;
-            var jsUrl = jsPath.StartsWith("http", StringComparison.OrdinalIgnoreCase)
-                ? jsPath
-                : "https://music.apple.com" + (jsPath.StartsWith('/') ? jsPath : "/" + jsPath);
-
-            var jsContent = await _http.GetStringAsync(jsUrl, cancellationToken).ConfigureAwait(false);
-            var jwtMatch = JwtRegex().Match(jsContent);
-            if (!jwtMatch.Success)
+            foreach (var jsPath in jsPaths.Take(5))
             {
-                Log("[Catalog] 未能从 Apple Music JS 提取匿名 Token，将降级使用 iTunes API");
-                _tokenRetryAfter = now.AddMinutes(10);
-                return null;
+                var jsUrl = jsPath.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                    ? jsPath
+                    : "https://music.apple.com" + (jsPath.StartsWith('/') ? jsPath : "/" + jsPath);
+
+                string jsContent;
+                try
+                {
+                    jsContent = await _http.GetStringAsync(jsUrl, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    continue;
+                }
+
+                var token = ExtractEs256Jwt(jsContent);
+                if (!string.IsNullOrWhiteSpace(token))
+                {
+                    _cachedWebToken = token;
+                    _tokenExpiresAt = now.AddHours(6);
+                    Log($"[Catalog] 已获取 Apple Music 网页目录匿名 Token (来自 {Path.GetFileName(jsPath)})");
+                    return _cachedWebToken;
+                }
             }
 
-            _cachedWebToken = jwtMatch.Value;
-            _tokenExpiresAt = now.AddHours(6);
-            Log("[Catalog] 已获取 Apple Music 网页目录匿名 Token");
-            return _cachedWebToken;
+            Log("[Catalog] 未能从 Apple Music JS 提取匿名 Token，将降级使用 iTunes API");
+            _tokenRetryAfter = now.AddMinutes(10);
+            return null;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -769,12 +815,60 @@ public sealed partial class AppleCatalogResolver : IAppleCatalogResolver
             : string.Empty;
     }
 
+    public static string? ExtractEs256Jwt(string jsContent)
+    {
+        if (string.IsNullOrEmpty(jsContent))
+        {
+            return null;
+        }
+
+        foreach (Match match in JwtRegex().Matches(jsContent))
+        {
+            if (!match.Success)
+            {
+                continue;
+            }
+
+            var candidate = match.Value;
+            var dotIdx = candidate.IndexOf('.');
+            if (dotIdx <= 0)
+            {
+                continue;
+            }
+
+            var headerB64 = candidate[..dotIdx].Replace('-', '+').Replace('_', '/');
+            var pad = headerB64.Length % 4;
+            if (pad > 0)
+            {
+                headerB64 += new string('=', 4 - pad);
+            }
+
+            try
+            {
+                var headerJson = Encoding.UTF8.GetString(Convert.FromBase64String(headerB64));
+                if (headerJson.Contains("ES256", StringComparison.OrdinalIgnoreCase))
+                {
+                    return candidate;
+                }
+            }
+            catch
+            {
+                // Ignore non-JWT base64 false positives.
+            }
+        }
+
+        return null;
+    }
+
     private void Log(string message) => DiagnosticLog?.Invoke(message);
 
     [GeneratedRegex(@"/assets/index[~-][a-zA-Z0-9._-]+\.js", RegexOptions.Compiled)]
     private static partial Regex IndexJsRegex();
 
-    [GeneratedRegex(@"eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6[A-Za-z0-9._-]+", RegexOptions.Compiled)]
+    [GeneratedRegex(@"/assets/[a-zA-Z0-9._~-]+\.js", RegexOptions.Compiled)]
+    private static partial Regex AnyAssetJsRegex();
+
+    [GeneratedRegex(@"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}", RegexOptions.Compiled)]
     private static partial Regex JwtRegex();
 
     [GeneratedRegex(@"\s*[\(\[（](?:feat\.?|ft\.?|with)\s+[^\)\]）]+[\)\]）]\s*$", RegexOptions.IgnoreCase | RegexOptions.Compiled)]

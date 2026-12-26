@@ -105,6 +105,19 @@ public sealed class TitleScopeCoreTests
     }
 
     [Fact]
+    public void ExtractEs256Jwt_MatchesHeaderWithOrWithoutTypField()
+    {
+        // Header: {"alg":"ES256","kid":"ABCDEF1234"} (no "typ":"JWT" field)
+        var jwtNoTyp = "eyJhbGciOiJFUzI1NiIsImtpZCI6IkFCQ0RFRjEyMzQifQ.eyJpc3MiOiJBUFBMRV9NVVNJQyIsImlhdCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJlX3BheWxvYWRfZXhhbXBsZV8xMjM0NTY";
+        var js = $"const cfg={{token:\"{jwtNoTyp}\"}};";
+        Assert.Equal(jwtNoTyp, AppleCatalogResolver.ExtractEs256Jwt(js));
+
+        // Header: {"kid":"ABCDEF1234","alg":"ES256","typ":"JWT"} (reordered keys)
+        var jwtReordered = "eyJraWQiOiJBQkNERUYxMjM0IiwiYWxnIjoiRVMyNTYiLCJ0eXAiOiJKV1QifQ.eyJpc3MiOiJBUFBMRV9NVVNJQyIsImlhdCI6MTcwMDAwMDAwMH0.c2lnbmF0dXJlX3BheWxvYWRfZXhhbXBsZV8xMjM0NTY";
+        Assert.Equal(jwtReordered, AppleCatalogResolver.ExtractEs256Jwt($"var t='{jwtReordered}';"));
+    }
+
+    [Fact]
     public async Task Engine_ResolvesJapaneseRomaji_AndHitsCache()
     {
         var fakeResolver = new FakeCatalogResolver(

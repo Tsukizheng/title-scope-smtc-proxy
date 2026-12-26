@@ -105,7 +105,7 @@ public sealed class SmtcProxyService : IDisposable
             return Task.CompletedTask;
         }
 
-        return HandleMediaPropertiesAsync(session);
+        return HandleMediaPropertiesAsync(session, forceRefresh: true);
     }
 
     public void ClearCacheAndRefresh()
@@ -245,25 +245,11 @@ public sealed class SmtcProxyService : IDisposable
         SyncTimelineFromSource();
     }
 
-    private async Task HandleMediaPropertiesAsync(GlobalSystemMediaTransportControlsSession session)
+    private async Task HandleMediaPropertiesAsync(GlobalSystemMediaTransportControlsSession session, bool forceRefresh = false)
     {
         if (_disposed)
         {
             return;
-        }
-
-        var generation = Interlocked.Increment(ref _trackGeneration);
-        CancellationTokenSource? previousCts;
-        var cts = new CancellationTokenSource();
-        previousCts = Interlocked.Exchange(ref _resolveCts, cts);
-        try
-        {
-            previousCts?.Cancel();
-            previousCts?.Dispose();
-        }
-        catch
-        {
-            // Ignore cancellation race.
         }
 
         GlobalSystemMediaTransportControlsSessionMediaProperties props;
@@ -277,7 +263,7 @@ public sealed class SmtcProxyService : IDisposable
             return;
         }
 
-        if (generation != Volatile.Read(ref _trackGeneration) || _disposed)
+        if (_disposed)
         {
             return;
         }
@@ -310,6 +296,55 @@ public sealed class SmtcProxyService : IDisposable
             session.SourceAppUserModelId ?? string.Empty);
 
         var normalized = AppleMusicSmtcNormalizer.Normalize(rawTrack, _engine.Config.NormalizeAppleMusicArtistField);
+
+        // Ignore Apple Music idle placeholder ("未在播放" / "Not Playing").
+        if (IsIdlePlaceholder(normalized))
+        {
+            _lastRawTrack = null;
+            _lastResult = null;
+            _proxySmtc.IsEnabled = false;
+            NotifyStatusChanged();
+            return;
+        }
+
+        // Apple Music often fires MediaPropertiesChanged 2-3 times in rapid succession for the same track,
+        // sometimes dropping EndTime to 0 on the second event. Preserve the valid duration and skip redundant work.
+        var prevRaw = _lastRawTrack;
+        if (!forceRefresh && prevRaw is not null)
+        {
+            var prevNorm = AppleMusicSmtcNormalizer.Normalize(prevRaw, _engine.Config.NormalizeAppleMusicArtistField);
+            var sameTrack = string.Equals(prevNorm.Title, normalized.Title, StringComparison.Ordinal)
+                            && string.Equals(prevNorm.Artist, normalized.Artist, StringComparison.Ordinal)
+                            && string.Equals(prevNorm.AlbumTitle, normalized.AlbumTitle, StringComparison.Ordinal);
+            if (sameTrack)
+            {
+                if (!duration.HasValue && prevRaw.Duration.HasValue)
+                {
+                    // Duplicate event with missing duration: keep the earlier resolution running.
+                    return;
+                }
+
+                if (duration.HasValue == prevRaw.Duration.HasValue)
+                {
+                    // Identical duplicate event: skip re-triggering.
+                    return;
+                }
+            }
+        }
+
+        var generation = Interlocked.Increment(ref _trackGeneration);
+        var cts = new CancellationTokenSource();
+        var previousCts = Interlocked.Exchange(ref _resolveCts, cts);
+        try
+        {
+            previousCts?.Cancel();
+            previousCts?.Dispose();
+        }
+        catch
+        {
+            // Ignore cancellation race.
+        }
+
         _lastRawTrack = rawTrack;
 
         Log($"[SMTC] 收到曲目: title=\"{normalized.Title}\", artist=\"{normalized.Artist}\", album=\"{normalized.AlbumTitle}\", dur={(duration.HasValue ? $"{(int)duration.Value.TotalSeconds}s" : "未知")}");
@@ -591,6 +626,20 @@ public sealed class SmtcProxyService : IDisposable
         {
             Log($"转发进度拖动失败: {ex.Message}");
         }
+    }
+
+    private static bool IsIdlePlaceholder(RawSmtcTrack track)
+    {
+        if (!string.IsNullOrWhiteSpace(track.Artist))
+        {
+            return false;
+        }
+
+        var t = track.Title.Trim();
+        return t.Length == 0
+               || string.Equals(t, "未在播放", StringComparison.OrdinalIgnoreCase)
+               || string.Equals(t, "Not Playing", StringComparison.OrdinalIgnoreCase)
+               || string.Equals(t, "再生停止中", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string FormatResolutionDetail(CorrectionResult? result)
