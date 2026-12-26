@@ -3,9 +3,18 @@ name: Build Windows SMTC Proxy & Windhawk Mod
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing GitHub Release tag to upload built assets to (e.g. v1.0.0)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
 
 jobs:
   build-windows:
@@ -64,3 +73,15 @@ jobs:
           name: TitleScopeSmtcProxy-win-x64
           path: publish/win-x64/TitleScopeSmtcProxy.exe
           if-no-files-found: error
+
+      - name: Upload assets to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.release_tag != '' && inputs.release_tag || github.ref_name }}
+        shell: pwsh
+        run: |
+          gh release upload "$env:TAG_NAME" `
+            publish/win-x64/TitleScopeSmtcProxy.exe `
+            windhawk-mod/apple-music-title-scope.wh.cpp `
+            --clobber
