@@ -247,6 +247,26 @@ public sealed class TitleScopeCoreTests
     }
 
     [Fact]
+    public async Task Engine_ResolvesAnimeGenreTrackWithJpIsrc_AndChineseArtistName()
+    {
+        var fakeResolver = new FakeCatalogResolver(
+            accountSong: new CatalogSongInfo("1648858414", "心臓", "蓝井艾露", "心臓 - EP", ["动画", "音乐"], "JPU902202697", 214000),
+            localizedByLang: new Dictionary<string, CatalogSongInfo>
+            {
+                ["ja-JP"] = new("1648858414", "心臓", "藍井エイル", "心臓 - EP", ["アニメ", "ミュージック"], "JPU902202697", 214000)
+            });
+
+        var engine = new TitleCorrectionEngine(ScopeConfig.Defaults(), new TitleCorrectionCache(), fakeResolver);
+        var raw = new RawSmtcTrack("心臓", "蓝井艾露", "心臓 - EP", "蓝井艾露", [], TimeSpan.FromSeconds(214));
+
+        var result = await engine.ResolveAsync(raw);
+        Assert.Equal(CorrectionStatus.Resolved, result.Status);
+        Assert.Equal("心臓", result.EffectiveTitle);
+        Assert.Equal("藍井エイル", result.EffectiveArtist);
+        Assert.Equal("ja-JP", result.ResolvedLanguage);
+    }
+
+    [Fact]
     public void Cache_PrunesDisallowedLanguages_WhenConfigChanges()
     {
         var cache = new TitleCorrectionCache();

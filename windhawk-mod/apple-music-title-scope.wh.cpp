@@ -377,7 +377,7 @@ struct ScopeConfig {
     static bool IsJapaneseGenre(const std::wstring& g) {
         std::wstring n = ToLowerW(TrimW(g));
         static const wchar_t* kMarkers[] = {
-            L"j-pop", L"japanese", L"日本", L"日语", L"日語", L"anime", L"动漫", L"動漫", L"enka", L"演歌", L"kayokyoku"
+            L"j-pop", L"japanese", L"日本", L"日语", L"日語", L"anime", L"动漫", L"動漫", L"动画", L"動畫", L"enka", L"演歌", L"kayokyoku"
         };
         for (auto* m : kMarkers) if (n.find(m) != std::wstring::npos) return true;
         return false;
@@ -530,14 +530,13 @@ struct ScopeConfig {
             if (IsChineseOrKoreanGenre(g)) return allowChinese ? "zh-Hans-CN" : "";
             if (IsCjkOrAsianGenre(g)) anyAsian = true;
         }
-        if (anyAsian) return "";
         if (isrc.size() >= 2) {
             std::string cc = isrc.substr(0, 2);
             for (char& c : cc) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
             if (cc == "JP") return allowJapanese ? "ja-JP" : "";
             if (cc == "KR") return allowKorean ? "ko-KR" : "";
             if (cc == "CN" || cc == "HK" || cc == "MO" || cc == "TW") return allowChinese ? "zh-Hans-CN" : "";
-            if (IsWesternIsrc(isrc)) return allowEnglish ? "en-US" : "";
+            if (!anyAsian && IsWesternIsrc(isrc)) return allowEnglish ? "en-US" : "";
         }
         return "";
     }

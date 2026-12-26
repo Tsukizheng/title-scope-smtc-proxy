@@ -285,7 +285,7 @@ public sealed record ScopeConfig
         }
 
         var norm = genre.Trim().ToLowerInvariant();
-        return ContainsAnyMarker(norm, "j-pop", "japanese", "日本", "日语", "日語", "anime", "动漫", "動漫", "enka", "演歌", "kayokyoku");
+        return ContainsAnyMarker(norm, "j-pop", "japanese", "日本", "日语", "日語", "anime", "动漫", "動漫", "动画", "動畫", "enka", "演歌", "kayokyoku");
     }
 
     public static bool IsChineseOrKoreanGenre(string? genre)
@@ -581,7 +581,7 @@ public sealed record ScopeConfig
                 }
 
                 var norm = g.Trim().ToLowerInvariant();
-                if (ContainsAnyMarker(norm, "j-pop", "japanese", "日本", "日语", "日語", "anime", "动漫", "動漫", "enka", "演歌", "kayokyoku"))
+                if (ContainsAnyMarker(norm, "j-pop", "japanese", "日本", "日语", "日語", "anime", "动漫", "動漫", "动画", "動畫", "enka", "演歌", "kayokyoku"))
                 {
                     return AllowJapanese ? "ja-JP" : null;
                 }
@@ -601,11 +601,6 @@ public sealed record ScopeConfig
                     anyAsianGenre = true;
                 }
             }
-        }
-
-        if (anyAsianGenre)
-        {
-            return null;
         }
 
         if (isrcs is not null)
@@ -639,7 +634,7 @@ public sealed record ScopeConfig
                     return AllowChinese ? "zh-Hans-CN" : null;
                 }
 
-                if (IsWesternIsrc(trimmed))
+                if (!anyAsianGenre && IsWesternIsrc(trimmed))
                 {
                     return AllowEnglish ? "en-US" : null;
                 }
