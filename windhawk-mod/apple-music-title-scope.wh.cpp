@@ -1,8 +1,8 @@
 // ==WindhawkMod==
 // @id              apple-music-title-scope
-// @name            Apple Music 原地区标题增强 (SMTC)
-// @description     原地修正 Windows 版 Apple Music 输出到 SMTC 的歌曲名、艺人名与专辑名，保留原生封面与时间轴
-// @version         1.0.0
+// @name            Apple Music 原地区标题增强 (UI + SMTC)
+// @description     原地修正 Windows 版 Apple Music 客户端内部界面（播放栏、迷你播放器、歌单、专辑页、推荐卡片与资料库）及 SMTC 的歌曲名、艺人名与专辑名
+// @version         2.0.6
 // @author          Tsukizheng
 // @github          https://github.com/Tsukizheng/title-scope-smtc-proxy
 // @include         AppleMusic.exe
@@ -12,26 +12,24 @@
 
 // ==WindhawkModReadme==
 /*
-# Apple Music 原地区标题增强 (SMTC 原地改写版)
+# Apple Music 原地区标题增强 (客户端内 UI + SMTC 一体版)
 
-本 Mod 将 Android 版 AM++ (https://github.com/Zennmn/AM-plus-plus)
-的核心原地区修正策略移植到 Windows，直接在 `AppleMusic.exe` 进程内 Hook WinRT
-`ISystemMediaTransportControlsDisplayUpdater::Update`，**原地改写** Apple Music 自己发出的 SMTC 元数据。
+本 Mod 将 Android 版 AM++ (https://github.com/Zennmn/AM-plus-plus) 与 TitleScope 插件的核心原地区修正策略移植到 Windows 版 Apple Music，同时覆盖：
 
-## 为什么选择原地改写？
-- **保留 Apple Music 原生 `SourceAppUserModelId`**：Lyricify、LyricsBlossom 等歌词软件针对桌面端 Apple Music 的时间戳补偿与专属优化全部自动生效。
-- **保留原生封面与时间轴**：完全不触碰 `Thumbnail` 与 `TimelineProperties`，切歌封面与进度同步零延迟、无残留。
-- **无重复会话**：系统控制中心、锁屏、蓝牙设备、歌词软件全部无感生效，不会多出第二个媒体卡片。
+## 1. 客户端内部界面原地修正（v2.0 新增）
+- **顶部播放栏与迷你播放器**：Hook `AMP.Services.CommonModels.NowPlayingItem`（并直接读取精准 `AdamId` 直查 Apple Music 目录 API），异步解析完成后通过 `INotifyPropertyChanged` **无闪烁原地刷新**。
+- **歌单、专辑页、推荐区块与资料库**：自动捕获 `TrackLockup`、`AlbumTrackLockup`、`AlbumDetailHeaderLockup`、`SquareLockup`、`PosterLockup`、`ArtistDetailHeader` 与 `Link`（艺人/专辑列），共享本地持久化缓存并支持异步原地刷新。
 
-## 使用方式
-1. 安装 [Windhawk](https://windhawk.net/)。
-2. 点击右下角 **Create a new mod**，将本文件内容完整粘贴并点击 **Compile mod**。
-3. 重启 Windows 版 Apple Music 即可生效；可在 Mod 的 **Settings** 页调整语言白名单与地区，在 **Logs** 页查看实时解析日志。
+## 2. SMTC 原地改写
+- 直接在 `AppleMusic.exe` 进程内 Hook WinRT `ISystemMediaTransportControlsDisplayUpdater::Update`，保留原生 `SourceAppUserModelId`、封面与时间轴，Lyricify / LyricsBlossom / BetterLyrics 等歌词软件无感生效。
 */
 // ==/WindhawkModReadme==
 
 // ==WindhawkModSettings==
 /*
+- enableInAppUiRewrite: true
+  $name: 开启客户端内 UI 原地区标题修正
+  $description: 修正 Apple Music 顶部播放栏、迷你播放器、歌单、专辑页、推荐卡片与资料库列表中的歌名、艺人名与专辑名
 - allowJapanese: true
   $name: 允许日语原名 (ja-JP)
   $description: 将日语歌曲的罗马音或中文译名还原为日文原名
@@ -57,11 +55,11 @@
   $name: 账号地区 (Storefront)
   $description: 你的 Apple Music 账号所在地区代码（例如 cn / hk / tw / us / jp / kr）
 - preserveArtistAlbumDash: false
-  $name: 保留「艺人 — 专辑」合并格式
-  $description: 关闭时将修正后的艺人名和专辑名分别写入 Artist 与 AlbumTitle；开启时若原字段含「 — 」则按原格式拼回 Artist
+  $name: 保留 SMTC「艺人 — 专辑」合并格式
+  $description: 关闭时将修正后的艺人名和专辑名分别写入 SMTC Artist 与 AlbumTitle；开启时若原字段含「 — 」则按原格式拼回 Artist
 - enableDebugLog: true
   $name: 输出详细诊断日志
-  $description: 在 Windhawk Mod Logs 中打印每首曲目的 SMTC 接收与目录解析详情
+  $description: 在 Windhawk Mod Logs 中打印每首曲目的 UI/SMTC 接收与目录解析详情
 - clearCacheOnReload: false
   $name: 保存设置时清空本地缓存
   $description: 勾选并保存设置后立即清空磁盘与内存缓存（执行一次后请手动关闭）
@@ -75,10 +73,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cwctype>
+#include <deque>
 #include <fstream>
 #include <memory>
 #include <mutex>
@@ -94,7 +94,7 @@
 namespace {
 
 // ============================================================================
-// Minimal WinRT COM ABI definitions (exact IIDs & vtable slots from Windows 10 SDK)
+// Minimal WinRT COM ABI definitions (exact IIDs & vtable slots)
 // ============================================================================
 
 using HSTRING = void*;
@@ -103,6 +103,7 @@ struct WinRtApi {
     using RoInitializeFn = HRESULT(WINAPI*)(int initType);
     using RoUninitializeFn = void(WINAPI*)();
     using RoActivateInstanceFn = HRESULT(WINAPI*)(HSTRING activatableClassId, IUnknown** instance);
+    using RoGetActivationFactoryFn = HRESULT(WINAPI*)(HSTRING activatableClassId, REFIID iid, void** factory);
     using WindowsCreateStringFn = HRESULT(WINAPI*)(LPCWSTR sourceString, UINT32 length, HSTRING* string);
     using WindowsDeleteStringFn = HRESULT(WINAPI*)(HSTRING string);
     using WindowsGetStringRawBufferFn = PCWSTR(WINAPI*)(HSTRING string, UINT32* length);
@@ -111,6 +112,7 @@ struct WinRtApi {
     RoInitializeFn RoInitialize = nullptr;
     RoUninitializeFn RoUninitialize = nullptr;
     RoActivateInstanceFn RoActivateInstance = nullptr;
+    RoGetActivationFactoryFn RoGetActivationFactory = nullptr;
     WindowsCreateStringFn WindowsCreateString = nullptr;
     WindowsDeleteStringFn WindowsDeleteString = nullptr;
     WindowsGetStringRawBufferFn WindowsGetStringRawBuffer = nullptr;
@@ -123,10 +125,11 @@ struct WinRtApi {
         RoInitialize = reinterpret_cast<RoInitializeFn>(GetProcAddress(combase, "RoInitialize"));
         RoUninitialize = reinterpret_cast<RoUninitializeFn>(GetProcAddress(combase, "RoUninitialize"));
         RoActivateInstance = reinterpret_cast<RoActivateInstanceFn>(GetProcAddress(combase, "RoActivateInstance"));
+        RoGetActivationFactory = reinterpret_cast<RoGetActivationFactoryFn>(GetProcAddress(combase, "RoGetActivationFactory"));
         WindowsCreateString = reinterpret_cast<WindowsCreateStringFn>(GetProcAddress(combase, "WindowsCreateString"));
         WindowsDeleteString = reinterpret_cast<WindowsDeleteStringFn>(GetProcAddress(combase, "WindowsDeleteString"));
         WindowsGetStringRawBuffer = reinterpret_cast<WindowsGetStringRawBufferFn>(GetProcAddress(combase, "WindowsGetStringRawBuffer"));
-        return RoActivateInstance && WindowsCreateString && WindowsDeleteString && WindowsGetStringRawBuffer;
+        return RoActivateInstance && RoGetActivationFactory && WindowsCreateString && WindowsDeleteString && WindowsGetStringRawBuffer;
     }
 };
 
@@ -250,6 +253,7 @@ bool ContainsAsciiCI(const std::string& haystack, const char* needle) {
 // ============================================================================
 
 struct ScopeConfig {
+    bool enableInAppUiRewrite = true;
     bool allowJapanese = true;
     bool allowEnglish = true;
     bool allowKorean = false;
@@ -477,11 +481,15 @@ struct ScopeConfig {
         const std::wstring& aliasTitle, const std::wstring& aliasArtist,
         const std::wstring& locTitle, const std::wstring& locArtist) {
         if (ContainsHangul(aliasArtist) || ContainsHangul(aliasTitle)) return false;
-        if (ContainsCjkKanaOrHangul(locArtist) || !ContainsLatinLetter(locArtist)) return false;
-        if (!ContainsKana(aliasArtist) && !ContainsHan(aliasArtist)) return false;
+        bool latinToJp = !ContainsCjkKanaOrHangul(locArtist) && ContainsLatinLetter(locArtist) &&
+                         (ContainsKana(aliasArtist) || ContainsHan(aliasArtist));
+        bool hanToLatin = ContainsHan(locArtist) && !ContainsKana(locArtist) && !ContainsHangul(locArtist) &&
+                          !ContainsCjkKanaOrHangul(aliasArtist) && ContainsLatinLetter(aliasArtist);
+        if (!latinToJp && !hanToLatin) return false;
         auto na = NormalizeAsciiAlphaNum(aliasTitle);
         auto nl = NormalizeAsciiAlphaNum(locTitle);
-        return !na.empty() && na == nl;
+        if (!na.empty() && na == nl) return true;
+        return ToLowerW(TrimW(aliasTitle)) == ToLowerW(TrimW(locTitle));
     }
 
     static std::wstring NormalizeEnglishComparable(const std::wstring& s) {
@@ -898,6 +906,8 @@ struct TrackCache {
     std::mutex mtx;
     std::unordered_map<std::wstring, ResolvedAlias> tracks;
     std::unordered_map<std::wstring, std::string> artistLangs;
+    std::unordered_map<std::wstring, std::pair<std::wstring, std::string>> artistAliases; // rawLower -> (resolved, lang)
+    std::unordered_map<std::wstring, std::pair<std::wstring, std::string>> albumAliases;  // rawLower -> (resolved, lang)
     std::wstring dataDir;
 
     static std::string EscapeField(const std::string& s) {
@@ -918,6 +928,97 @@ struct TrackCache {
         }
     }
 
+    static bool IsMetadataSubtitleNotArtist(const std::wstring& s) {
+        std::wstring t = TrimW(s);
+        if (t.empty()) return true;
+        // Middle dot / bullet separators like "Single · 2026年" or "专辑 · 2020"
+        if (t.find(L'\x00B7') != std::wstring::npos || t.find(L'\x2022') != std::wstring::npos) {
+            return true;
+        }
+        // Year with "年" suffix, e.g. "2009年", "2026年"
+        if (t.size() >= 2 && t.back() == L'\x5E74') {
+            bool allDigits = true;
+            for (size_t i = 0; i + 1 < t.size(); ++i) {
+                if (t[i] < L'0' || t[i] > L'9') {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits) return true;
+        }
+        // Bare 4-digit year 1900..2099
+        if (t.size() == 4) {
+            bool allDigits = true;
+            for (wchar_t ch : t) {
+                if (ch < L'0' || ch > L'9') {
+                    allDigits = false;
+                    break;
+                }
+            }
+            if (allDigits) {
+                int y = (t[0] - L'0') * 1000 + (t[1] - L'0') * 100 + (t[2] - L'0') * 10 + (t[3] - L'0');
+                if (y >= 1900 && y <= 2099) return true;
+            }
+        }
+        std::wstring low = ToLowerW(t);
+        if (low.find(L" - single") != std::wstring::npos ||
+            low.find(L" - ep") != std::wstring::npos ||
+            low.find(L" (single)") != std::wstring::npos ||
+            low.find(L" (ep)") != std::wstring::npos) {
+            return true;
+        }
+        return false;
+    }
+
+    static std::vector<std::wstring> SplitArtistTokens(const std::wstring& s) {
+        std::vector<std::wstring> out;
+        std::wstring trimmed = TrimW(s);
+        if (trimmed.empty()) return out;
+
+        static const wchar_t* kDelims[] = {
+            L" & ", L" \x00D7 ", L"\x00D7", L"\x3001", L", ", L" / ",
+            L" feat. ", L" ft. ", L" with ", L" vs. "
+        };
+
+        std::wstring low = ToLowerW(trimmed);
+        size_t start = 0;
+        while (start < trimmed.size()) {
+            size_t bestPos = std::wstring::npos;
+            size_t bestLen = 0;
+            for (const wchar_t* d : kDelims) {
+                size_t dLen = wcslen(d);
+                size_t pos = low.find(d, start);
+                if (pos != std::wstring::npos && (bestPos == std::wstring::npos || pos < bestPos)) {
+                    bestPos = pos;
+                    bestLen = dLen;
+                }
+            }
+            if (bestPos == std::wstring::npos) {
+                std::wstring part = TrimW(trimmed.substr(start));
+                if (!part.empty()) out.push_back(std::move(part));
+                break;
+            }
+            std::wstring part = TrimW(trimmed.substr(start, bestPos - start));
+            if (!part.empty()) out.push_back(std::move(part));
+            start = bestPos + bestLen;
+        }
+        return out;
+    }
+
+    static bool LooksLikeMultiArtist(const std::wstring& s) {
+        return SplitArtistTokens(s).size() > 1;
+    }
+
+    static bool IsValidArtistAliasMapping(const std::wstring& rawArtist, const std::wstring& resolvedArtist) {
+        std::wstring raw = TrimW(rawArtist);
+        std::wstring res = TrimW(resolvedArtist);
+        if (raw.empty() || res.empty() || ToLowerW(raw) == ToLowerW(res)) return false;
+        if (IsMetadataSubtitleNotArtist(raw) || IsMetadataSubtitleNotArtist(res)) return false;
+        // Never map a single artist token to a multi-artist collaboration string
+        if (SplitArtistTokens(raw).size() == 1 && SplitArtistTokens(res).size() > 1) return false;
+        return true;
+    }
+
     void Load() {
         std::lock_guard<std::mutex> lock(mtx);
         if (dataDir.empty()) InitDir();
@@ -925,6 +1026,9 @@ struct TrackCache {
 
         tracks.clear();
         artistLangs.clear();
+        artistAliases.clear();
+        albumAliases.clear();
+        bool needPersistCleanup = false;
 
         {
             std::ifstream in(WideToUtf8(dataDir + L"\\cache.tsv"), std::ios::binary);
@@ -942,7 +1046,47 @@ struct TrackCache {
                     a.album = Utf8ToWide(cols[4]);
                     if (cols.size() >= 6) a.trackId = cols[5];
                     if (cols.size() >= 7) a.isrc = cols[6];
-                    tracks[Utf8ToWide(cols[0])] = std::move(a);
+                    std::wstring key = Utf8ToWide(cols[0]);
+                    // Auto-purge stale v2.0.1 entries where an album adamId was erroneously cached under id: with a track's trackId
+                    if (key.rfind(L"id:", 0) == 0 && !a.trackId.empty()) {
+                        std::wstring idPart = key.substr(3);
+                        if (idPart != Utf8ToWide(a.trackId)) {
+                            needPersistCleanup = true;
+                            continue;
+                        }
+                    }
+                    // Also seed artist/album aliases from existing title|artist|album keys
+                    if (key.rfind(L"id:", 0) != 0 && key.rfind(L"album:", 0) != 0) {
+                        size_t p1 = key.find(L'|');
+                        if (p1 != std::wstring::npos) {
+                            size_t p2 = key.find(L'|', p1 + 1);
+                            std::wstring rawTit = key.substr(0, p1);
+                            std::wstring rawArt = (p2 == std::wstring::npos) ? key.substr(p1 + 1) : key.substr(p1 + 1, p2 - p1 - 1);
+                            std::wstring rawAlb = (p2 == std::wstring::npos) ? L"" : key.substr(p2 + 1);
+                            // Auto-purge stale false matches where CJK title/artist was mapped to en-US (e.g. Zzz - 佐咲紗花 -> bye mugen)
+                            if (a.language.rfind("en", 0) == 0 &&
+                                (ScopeConfig::ContainsCjkKanaOrHangul(rawArt) || ScopeConfig::ContainsCjkKanaOrHangul(rawTit))) {
+                                needPersistCleanup = true;
+                                continue;
+                            }
+                            if (IsValidArtistAliasMapping(rawArt, a.artist)) {
+                                auto rawParts = SplitArtistTokens(rawArt);
+                                auto resParts = SplitArtistTokens(a.artist);
+                                if (rawParts.size() > 1 && rawParts.size() == resParts.size()) {
+                                    for (size_t i = 0; i < rawParts.size(); ++i) {
+                                        if (IsValidArtistAliasMapping(rawParts[i], resParts[i])) {
+                                            artistAliases[ToLowerW(rawParts[i])] = {resParts[i], a.language};
+                                        }
+                                    }
+                                }
+                                artistAliases[rawArt] = {a.artist, a.language};
+                            }
+                            if (!rawAlb.empty() && !a.album.empty() && ToLowerW(a.album) != rawAlb) {
+                                albumAliases[rawAlb] = {a.album, a.language};
+                            }
+                        }
+                    }
+                    tracks[std::move(key)] = std::move(a);
                 }
             }
         }
@@ -956,6 +1100,67 @@ struct TrackCache {
                 }
             }
         }
+        {
+            std::ifstream in(WideToUtf8(dataDir + L"\\artist_aliases.tsv"), std::ios::binary);
+            std::string line;
+            while (std::getline(in, line)) {
+                std::vector<std::string> cols;
+                std::stringstream ss(line);
+                std::string item;
+                while (std::getline(ss, item, '\t')) cols.push_back(item);
+                if (cols.size() >= 3) {
+                    std::wstring k = Utf8ToWide(cols[0]);
+                    std::wstring v = Utf8ToWide(cols[1]);
+                    if (!IsValidArtistAliasMapping(k, v) ||
+                        (cols[2].rfind("en", 0) == 0 && ScopeConfig::ContainsCjkKanaOrHangul(k))) {
+                        needPersistCleanup = true;
+                        continue;
+                    }
+                    artistAliases[std::move(k)] = {std::move(v), cols[2]};
+                }
+            }
+        }
+        {
+            persistedNegatives.clear();
+            int64_t nowSec = NowEpochSec();
+            std::ifstream in(WideToUtf8(dataDir + L"\\negative.tsv"), std::ios::binary);
+            std::string line;
+            while (std::getline(in, line)) {
+                auto tab = line.find('\t');
+                if (tab != std::string::npos) {
+                    try {
+                        int64_t exp = std::stoll(line.substr(tab + 1));
+                        if (exp > nowSec) {
+                            persistedNegatives[Utf8ToWide(line.substr(0, tab))] = exp;
+                        }
+                    } catch (...) {}
+                }
+            }
+        }
+        if (needPersistCleanup) {
+            PersistLocked();
+        }
+    }
+
+    static int64_t NowEpochSec() {
+        return std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    }
+
+    void PersistNegativeLocked() {
+        if (dataDir.empty()) return;
+        std::wstring tmp = dataDir + L"\\negative.tsv.tmp";
+        std::wstring dst = dataDir + L"\\negative.tsv";
+        std::ofstream out(WideToUtf8(tmp), std::ios::binary | std::ios::trunc);
+        int64_t nowSec = NowEpochSec();
+        for (const auto& [k, exp] : persistedNegatives) {
+            if (exp > nowSec) {
+                out << EscapeField(WideToUtf8(k)) << '\t' << exp << '\n';
+            }
+        }
+        out.close();
+        MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
     }
 
     void PersistLocked() {
@@ -986,6 +1191,18 @@ struct TrackCache {
             out.close();
             MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
         }
+        {
+            std::wstring tmp = dataDir + L"\\artist_aliases.tsv.tmp";
+            std::wstring dst = dataDir + L"\\artist_aliases.tsv";
+            std::ofstream out(WideToUtf8(tmp), std::ios::binary | std::ios::trunc);
+            for (const auto& [k, v] : artistAliases) {
+                out << EscapeField(WideToUtf8(k)) << '\t'
+                    << EscapeField(WideToUtf8(v.first)) << '\t'
+                    << EscapeField(v.second) << '\n';
+            }
+            out.close();
+            MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
     }
 
     bool TryGet(const std::wstring& key, ResolvedAlias& out) {
@@ -996,10 +1213,138 @@ struct TrackCache {
         return true;
     }
 
+    bool TryGetByTitleArtist(const std::wstring& rawTitle, const std::wstring& rawArtist, ResolvedAlias& out) {
+        std::wstring nt = ToLowerW(TrimW(rawTitle));
+        std::wstring na = ToLowerW(TrimW(rawArtist));
+        if (nt.empty()) return false;
+        std::wstring prefix = nt + L"|" + na + L"|";
+        std::lock_guard<std::mutex> lock(mtx);
+        auto exact = tracks.find(prefix);
+        if (exact != tracks.end()) {
+            out = exact->second;
+            return true;
+        }
+        for (const auto& [k, v] : tracks) {
+            if (k.rfind(prefix, 0) == 0) {
+                out = v;
+                return true;
+            }
+        }
+        // Try via known artist alias (e.g. Necry Talkie -> ネクライトーキー)
+        if (!na.empty()) {
+            auto ait = artistAliases.find(na);
+            if (ait != artistAliases.end() && !ait->second.first.empty()) {
+                std::wstring mappedPrefix = nt + L"|" + ToLowerW(TrimW(ait->second.first)) + L"|";
+                auto mex = tracks.find(mappedPrefix);
+                if (mex != tracks.end()) {
+                    out = mex->second;
+                    return true;
+                }
+                for (const auto& [k, v] : tracks) {
+                    if (k.rfind(mappedPrefix, 0) == 0) {
+                        out = v;
+                        return true;
+                    }
+                }
+            }
+            // Also check album-page resolutions cached with empty rawArtist ("smoke and blue||")
+            // when title is specific (>= 6 chars) and actually translated/rewritten.
+            if (nt.size() >= 6) {
+                auto emp = tracks.find(nt + L"||");
+                if (emp != tracks.end() && !emp->second.title.empty() &&
+                    ToLowerW(TrimW(emp->second.title)) != nt) {
+                    out = emp->second;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     void Put(const std::wstring& key, const ResolvedAlias& val) {
         std::lock_guard<std::mutex> lock(mtx);
         tracks[key] = val;
         PersistLocked();
+    }
+
+    bool RememberArtistAlias(const std::wstring& rawArtist, const std::wstring& resolvedArtist, const std::string& lang) {
+        std::wstring raw = TrimW(rawArtist);
+        std::wstring val = TrimW(resolvedArtist);
+        if (!IsValidArtistAliasMapping(raw, val)) return false;
+
+        auto rawParts = SplitArtistTokens(raw);
+        auto resParts = SplitArtistTokens(val);
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (rawParts.size() > 1 && rawParts.size() == resParts.size()) {
+                for (size_t i = 0; i < rawParts.size(); ++i) {
+                    if (!IsValidArtistAliasMapping(rawParts[i], resParts[i])) continue;
+                    std::wstring pk = ToLowerW(rawParts[i]);
+                    auto it = artistAliases.find(pk);
+                    if (it == artistAliases.end() || it->second.first != resParts[i]) {
+                        artistAliases[pk] = {resParts[i], lang};
+                        changed = true;
+                    }
+                }
+            }
+            std::wstring key = ToLowerW(raw);
+            auto it = artistAliases.find(key);
+            if (it == artistAliases.end() || it->second.first != val) {
+                artistAliases[key] = {val, lang};
+                changed = true;
+            }
+            if (changed) PersistLocked();
+        }
+        return changed;
+    }
+
+    bool RememberArtistAliasesFromList(const std::vector<std::wstring>& rawArtists,
+                                       const std::wstring& resolvedArtist,
+                                       const std::string& lang) {
+        if (rawArtists.empty() || resolvedArtist.empty()) return false;
+        if (rawArtists.size() == 1) {
+            return RememberArtistAlias(rawArtists[0], resolvedArtist, lang);
+        }
+        auto resParts = SplitArtistTokens(resolvedArtist);
+        if (resParts.size() != rawArtists.size()) return false;
+        bool changed = false;
+        for (size_t i = 0; i < rawArtists.size(); ++i) {
+            if (RememberArtistAlias(rawArtists[i], resParts[i], lang)) {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    bool TryGetArtistAlias(const std::wstring& rawArtist, std::wstring& outResolved, std::string& outLang) {
+        std::wstring key = ToLowerW(TrimW(rawArtist));
+        if (key.empty()) return false;
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = artistAliases.find(key);
+        if (it == artistAliases.end()) return false;
+        outResolved = it->second.first;
+        outLang = it->second.second;
+        return true;
+    }
+
+    void RememberAlbumAlias(const std::wstring& rawAlbum, const std::wstring& resolvedAlbum, const std::string& lang) {
+        std::wstring key = ToLowerW(TrimW(rawAlbum));
+        std::wstring val = TrimW(resolvedAlbum);
+        if (key.empty() || val.empty() || ToLowerW(val) == key) return;
+        std::lock_guard<std::mutex> lock(mtx);
+        albumAliases[key] = {val, lang};
+    }
+
+    bool TryGetAlbumAlias(const std::wstring& rawAlbum, std::wstring& outResolved, std::string& outLang) {
+        std::wstring key = ToLowerW(TrimW(rawAlbum));
+        if (key.empty()) return false;
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = albumAliases.find(key);
+        if (it == albumAliases.end()) return false;
+        outResolved = it->second.first;
+        outLang = it->second.second;
+        return true;
     }
 
     void Remove(const std::wstring& key) {
@@ -1028,13 +1373,21 @@ struct TrackCache {
     }
 
     std::unordered_map<std::wstring, std::chrono::steady_clock::time_point> negativeEntries;
+    std::unordered_map<std::wstring, int64_t> persistedNegatives;
+    int pendingNegWrites = 0;
 
     bool IsNegativelyCached(const std::wstring& key) {
         std::lock_guard<std::mutex> lock(mtx);
         auto it = negativeEntries.find(key);
-        if (it == negativeEntries.end()) return false;
-        if (std::chrono::steady_clock::now() < it->second) return true;
-        negativeEntries.erase(it);
+        if (it != negativeEntries.end()) {
+            if (std::chrono::steady_clock::now() < it->second) return true;
+            negativeEntries.erase(it);
+        }
+        auto pit = persistedNegatives.find(key);
+        if (pit != persistedNegatives.end()) {
+            if (NowEpochSec() < pit->second) return true;
+            persistedNegatives.erase(pit);
+        }
         return false;
     }
 
@@ -1042,11 +1395,29 @@ struct TrackCache {
         std::lock_guard<std::mutex> lock(mtx);
         auto ttl = isTransient ? std::chrono::seconds(5) : std::chrono::hours(24);
         negativeEntries[key] = std::chrono::steady_clock::now() + ttl;
+        if (!isTransient) {
+            persistedNegatives[key] = NowEpochSec() + 7LL * 24 * 3600;
+            if (++pendingNegWrites >= 5) {
+                pendingNegWrites = 0;
+                PersistNegativeLocked();
+            }
+        }
+    }
+
+    void FlushNegatives() {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (pendingNegWrites > 0) {
+            pendingNegWrites = 0;
+            PersistNegativeLocked();
+        }
     }
 
     void ClearNegative() {
         std::lock_guard<std::mutex> lock(mtx);
         negativeEntries.clear();
+        persistedNegatives.clear();
+        pendingNegWrites = 0;
+        PersistNegativeLocked();
     }
 
     void PruneDisallowed(const ScopeConfig& cfg) {
@@ -1061,6 +1432,21 @@ struct TrackCache {
                 ++it;
             }
         }
+        for (auto it = artistAliases.begin(); it != artistAliases.end();) {
+            if (!cfg.IsLanguageAllowed(it->second.second)) {
+                it = artistAliases.erase(it);
+                changed = true;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = albumAliases.begin(); it != albumAliases.end();) {
+            if (!cfg.IsLanguageAllowed(it->second.second)) {
+                it = albumAliases.erase(it);
+            } else {
+                ++it;
+            }
+        }
         if (changed) PersistLocked();
     }
 
@@ -1068,8 +1454,13 @@ struct TrackCache {
         std::lock_guard<std::mutex> lock(mtx);
         tracks.clear();
         artistLangs.clear();
+        artistAliases.clear();
+        albumAliases.clear();
         negativeEntries.clear();
+        persistedNegatives.clear();
+        pendingNegWrites = 0;
         PersistLocked();
+        PersistNegativeLocked();
     }
 };
 
@@ -1169,6 +1560,15 @@ std::string GetPublicWebToken() {
         if (now < g_webToken.retryAfter) return {};
     }
 
+    static std::mutex fetchMtx;
+    std::lock_guard<std::mutex> fetchLock(fetchMtx);
+    now = std::chrono::steady_clock::now();
+    {
+        std::lock_guard<std::mutex> lock(g_webToken.mtx);
+        if (!g_webToken.token.empty() && now < g_webToken.expiresAt) return g_webToken.token;
+        if (now < g_webToken.retryAfter) return {};
+    }
+
     auto htmlResp = HttpGet(L"music.apple.com", L"/us/browse");
     if (htmlResp.statusCode != 200 || htmlResp.body.empty()) {
         std::lock_guard<std::mutex> lock(g_webToken.mtx);
@@ -1239,8 +1639,47 @@ std::optional<CatalogSong> ParseWebSong(const JsonValue& item) {
     return s;
 }
 
+std::atomic<bool> g_unloading{false};
+
+struct SearchRateLimiter {
+    std::mutex mtx;
+    std::chrono::steady_clock::time_point nextWebSearch{};
+    std::chrono::steady_clock::time_point webBackoffUntil{};
+    std::chrono::steady_clock::time_point itunesBackoffUntil{};
+} g_searchLimiter;
+
+thread_local bool t_lastSearchRateLimited = false;
+
+bool PaceWebSearchOrSkip() {
+    std::chrono::steady_clock::time_point waitUntil;
+    {
+        std::lock_guard<std::mutex> lock(g_searchLimiter.mtx);
+        auto now = std::chrono::steady_clock::now();
+        if (now < g_searchLimiter.webBackoffUntil) {
+            t_lastSearchRateLimited = true;
+            return false;
+        }
+        if (g_searchLimiter.nextWebSearch > now) {
+            waitUntil = g_searchLimiter.nextWebSearch;
+            g_searchLimiter.nextWebSearch += std::chrono::milliseconds(650);
+        } else {
+            waitUntil = now;
+            g_searchLimiter.nextWebSearch = now + std::chrono::milliseconds(650);
+        }
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (waitUntil > now) {
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(waitUntil - now).count();
+        if (ms > 0 && ms <= 5000 && !g_unloading.load()) {
+            Sleep(static_cast<DWORD>(ms));
+        }
+    }
+    return !g_unloading.load();
+}
+
 std::vector<CatalogSong> SearchWebCatalog(
     const std::wstring& term, const std::string& storefront, const std::string& lang, int limit) {
+    if (!PaceWebSearchOrSkip()) return {};
     std::string token = GetPublicWebToken();
     if (token.empty()) return {};
 
@@ -1255,6 +1694,20 @@ std::vector<CatalogSong> SearchWebCatalog(
     if (resp.statusCode == 401) {
         std::lock_guard<std::mutex> lock(g_webToken.mtx);
         g_webToken.token.clear();
+        return {};
+    }
+    if (resp.statusCode == 429) {
+        t_lastSearchRateLimited = true;
+        bool shouldLog = false;
+        {
+            std::lock_guard<std::mutex> lock(g_searchLimiter.mtx);
+            auto now = std::chrono::steady_clock::now();
+            if (now >= g_searchLimiter.webBackoffUntil) {
+                shouldLog = true;
+            }
+            g_searchLimiter.webBackoffUntil = now + std::chrono::seconds(15);
+        }
+        if (shouldLog) LogDebug(L"[Catalog] Web Search 触发限流 (HTTP 429)，暂缓 15 秒");
         return {};
     }
     if (resp.statusCode != 200 || resp.body.empty()) return {};
@@ -1284,6 +1737,10 @@ std::vector<CatalogSong> FetchWebCatalogSongs(const std::string& path) {
     if (resp.statusCode == 401) {
         std::lock_guard<std::mutex> lock(g_webToken.mtx);
         g_webToken.token.clear();
+        return {};
+    }
+    if (resp.statusCode == 429) {
+        t_lastSearchRateLimited = true;
         return {};
     }
     if (resp.statusCode != 200 || resp.body.empty()) return {};
@@ -1331,11 +1788,32 @@ std::vector<CatalogSong> ParseItunesResults(const std::string& body) {
 
 std::vector<CatalogSong> SearchItunes(
     const std::wstring& term, const std::string& country, const std::string& lang, int limit) {
+    {
+        std::lock_guard<std::mutex> lock(g_searchLimiter.mtx);
+        if (std::chrono::steady_clock::now() < g_searchLimiter.itunesBackoffUntil) {
+            t_lastSearchRateLimited = true;
+            return {};
+        }
+    }
     std::string path = "/search?term=" + UrlEncodeUtf8(WideToUtf8(term)) +
                        "&country=" + UrlEncodeUtf8(country) +
                        "&entity=song&limit=" + std::to_string(limit);
     if (!lang.empty()) path += "&lang=" + UrlEncodeUtf8(lang);
     auto resp = HttpGet(L"itunes.apple.com", Utf8ToWide(path));
+    if (resp.statusCode == 403 || resp.statusCode == 429) {
+        t_lastSearchRateLimited = true;
+        bool shouldLog = false;
+        {
+            std::lock_guard<std::mutex> lock(g_searchLimiter.mtx);
+            auto now = std::chrono::steady_clock::now();
+            if (now >= g_searchLimiter.itunesBackoffUntil) {
+                shouldLog = true;
+            }
+            g_searchLimiter.itunesBackoffUntil = now + std::chrono::seconds(45);
+        }
+        if (shouldLog) LogDebug(L"[Catalog] iTunes Search 触发限流 (HTTP " + std::to_wstring(resp.statusCode) + L")，暂缓 45 秒");
+        return {};
+    }
     if (resp.statusCode != 200 || resp.body.empty()) return {};
     return ParseItunesResults(resp.body);
 }
@@ -1348,8 +1826,10 @@ std::optional<CatalogSong> LookupItunes(
     auto resp = HttpGet(L"itunes.apple.com", Utf8ToWide(path));
     if (resp.statusCode != 200 || resp.body.empty()) return std::nullopt;
     auto list = ParseItunesResults(resp.body);
-    if (list.empty()) return std::nullopt;
-    return list[0];
+    for (auto& item : list) {
+        if (item.trackId == trackId) return item;
+    }
+    return std::nullopt;
 }
 
 std::wstring NormalizeComparableW(const std::wstring& s) {
@@ -1377,7 +1857,7 @@ std::wstring StripAlbumSuffix(const std::wstring& s) {
 
 std::optional<CatalogSong> SelectBestCandidate(
     const std::wstring& title, const std::wstring& artist, const std::wstring& album, int64_t durationMs,
-    const std::vector<CatalogSong>& candidates) {
+    const std::vector<CatalogSong>& candidates, bool allowCrossScriptArtist = true) {
     if (candidates.empty()) return std::nullopt;
     std::wstring nTitle = NormalizeComparableW(title);
     std::wstring nArtist = NormalizeComparableW(artist);
@@ -1392,6 +1872,8 @@ std::optional<CatalogSong> SelectBestCandidate(
         const auto& c = candidates[i];
         int score = 0;
         int posSignals = 0;
+        bool artistMatched = false;
+        bool albumOrDurMatched = false;
 
         std::wstring cTitle = NormalizeComparableW(c.title);
         std::wstring cArtist = NormalizeComparableW(c.artist);
@@ -1410,28 +1892,34 @@ std::optional<CatalogSong> SelectBestCandidate(
 
         if (!nArtist.empty() && !cArtist.empty()) {
             if (cArtist == nArtist) {
-                score += 45; posSignals++;
+                score += 45; posSignals++; artistMatched = true;
             } else if (cArtist.find(nArtist) != std::wstring::npos || nArtist.find(cArtist) != std::wstring::npos) {
-                score += 25; posSignals++;
-            } else if (aCjk != ScopeConfig::ContainsCjkKanaOrHangul(c.artist)) {
+                score += 25; posSignals++; artistMatched = true;
+            } else if (allowCrossScriptArtist && aCjk != ScopeConfig::ContainsCjkKanaOrHangul(c.artist)) {
                 score += 0;
             } else {
-                score -= 15;
+                score -= 25;
             }
         }
 
         if (!nAlbum.empty() && !cAlbum.empty()) {
-            if (cAlbum == nAlbum) { score += 25; posSignals++; }
+            if (cAlbum == nAlbum) { score += 25; posSignals++; albumOrDurMatched = true; }
             else if (cAlbum.find(nAlbum) != std::wstring::npos || nAlbum.find(cAlbum) != std::wstring::npos) {
-                score += 12; posSignals++;
+                score += 12; posSignals++; albumOrDurMatched = true;
             }
         }
 
         if (durationMs > 1000 && c.durationMs > 1000) {
             int64_t diff = std::llabs(durationMs - c.durationMs);
-            if (diff <= 2500) { score += 35; posSignals++; }
-            else if (diff <= 5000) { score += 18; posSignals++; }
+            if (diff <= 2500) { score += 35; posSignals++; albumOrDurMatched = true; }
+            else if (diff <= 5000) { score += 18; posSignals++; albumOrDurMatched = true; }
             else if (diff >= 20000) { score -= 20; }
+        }
+
+        if (!nArtist.empty() && !artistMatched && !albumOrDurMatched) {
+            if (!allowCrossScriptArtist || nTitle.size() <= 4) {
+                continue;
+            }
         }
 
         if (i == 0) score += 15;
@@ -1485,6 +1973,10 @@ bool IsAliasAcceptable(
     return true;
 }
 
+std::optional<ResolvedAlias> ResolveFromAccountSong(
+    const CatalogSong& accountSong, const std::wstring& origTitle, const std::wstring& origArtist,
+    const std::string& knownArtistLang, const ScopeConfig& cfg);
+
 std::optional<ResolvedAlias> ResolveOriginalTrack(
     const std::wstring& title, const std::wstring& artist, const std::wstring& album,
     int64_t durationMs, const ScopeConfig& cfg) {
@@ -1516,12 +2008,16 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
     std::wstring query = artist.empty() ? title : (title + L" " + artist);
 
     std::optional<CatalogSong> accountSong;
+    bool webRateLimited = false;
     if (cfg.enableWebCatalogApi) {
         auto webCands = SearchWebCatalog(query, sf, webLang, 10);
-        if (webCands.empty() && !artist.empty()) {
+        webRateLimited = t_lastSearchRateLimited;
+        if (!webCands.empty()) {
+            accountSong = SelectBestCandidate(title, artist, album, durationMs, webCands, /*allowCrossScriptArtist=*/true);
+        } else if (!webRateLimited && !artist.empty()) {
             webCands = SearchWebCatalog(title, sf, webLang, 10);
+            accountSong = SelectBestCandidate(title, artist, album, durationMs, webCands, /*allowCrossScriptArtist=*/false);
         }
-        accountSong = SelectBestCandidate(title, artist, album, durationMs, webCands);
         if (accountSong) {
             LogDebug(L"[Catalog] Web API 命中: id=" + Utf8ToWide(accountSong->trackId) +
                      L", isrc=" + Utf8ToWide(accountSong->isrc));
@@ -1530,16 +2026,15 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
 
     if (!accountSong) {
         auto cands = SearchItunes(query, sf, itunesLang, 10);
-        if (cands.empty()) cands = SearchItunes(query, sf, "", 10);
-        if (cands.empty() && !artist.empty()) cands = SearchItunes(title, sf, itunesLang, 10);
-        if (cands.empty() && sf != "us") cands = SearchItunes(query, "us", "en_us", 10);
-        if (cands.empty() && cfg.allowJapanese && sf != "jp") {
-            cands = SearchItunes(query, "jp", "ja_jp", 10);
-            if (cands.empty() && !artist.empty() && durationMs > 1000) {
-                cands = SearchItunes(artist, "jp", "ja_jp", 25);
+        if (cands.empty() && !t_lastSearchRateLimited && durationMs > 1000) {
+            cands = SearchItunes(query, sf, "", 10);
+            if (cands.empty() && !t_lastSearchRateLimited && !artist.empty()) cands = SearchItunes(title, sf, itunesLang, 10);
+            if (cands.empty() && !t_lastSearchRateLimited && sf != "us") cands = SearchItunes(query, "us", "en_us", 10);
+            if (cands.empty() && !t_lastSearchRateLimited && cfg.allowJapanese && sf != "jp") {
+                cands = SearchItunes(query, "jp", "ja_jp", 10);
             }
         }
-        accountSong = SelectBestCandidate(title, artist, album, durationMs, cands);
+        accountSong = SelectBestCandidate(title, artist, album, durationMs, cands, /*allowCrossScriptArtist=*/true);
         if (accountSong && cfg.enableWebCatalogApi && accountSong->isrc.empty()) {
             if (auto enriched = FetchWebCatalogSingle("/v1/catalog/" + sf + "/songs/" + accountSong->trackId + "?l=" + webLang)) {
                 if (!enriched->isrc.empty()) accountSong->isrc = enriched->isrc;
@@ -1549,31 +2044,56 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
     }
 
     if (!accountSong) {
-        LogDebug(L"[Catalog] 未找到匹配曲目: " + query);
+        if (!t_lastSearchRateLimited) {
+            LogDebug(L"[Catalog] 未找到匹配曲目: " + query);
+        }
         return std::nullopt;
     }
 
+    return ResolveFromAccountSong(*accountSong, title, artist, knownArtistLang, cfg);
+}
+
+bool IsAllDigitsAscii(const std::string& s) {
+    if (s.empty()) return false;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+    }
+    return true;
+}
+
+std::optional<ResolvedAlias> ResolveFromAccountSong(
+    const CatalogSong& accountSong, const std::wstring& origTitle, const std::wstring& origArtist,
+    const std::string& knownArtistLang, const ScopeConfig& cfg) {
+
+    const std::wstring& title = origTitle.empty() ? accountSong.title : origTitle;
+    const std::wstring& artist = origArtist.empty() ? accountSong.artist : origArtist;
+
     // Determine target original language
-    if (ScopeConfig::HasConflictingRegionalEvidence(accountSong->genres, accountSong->isrc)) {
+    if (ScopeConfig::HasConflictingRegionalEvidence(accountSong.genres, accountSong.isrc)) {
         LogDebug(L"[跳过] 地区流派与 ISRC 冲突: " + title + L" - " + artist);
         return std::nullopt;
     }
 
-    std::string targetLang = cfg.InferOriginalLanguage(accountSong->genres, accountSong->isrc);
+    std::string targetLang = cfg.InferOriginalLanguage(accountSong.genres, accountSong.isrc);
     if (targetLang.empty() && !knownArtistLang.empty() && cfg.IsLanguageAllowed(knownArtistLang)) {
         targetLang = knownArtistLang;
     }
     if (targetLang.empty()) {
-        targetLang = cfg.InferAlbumOriginalLanguage(accountSong->genres, title, artist);
+        targetLang = cfg.InferAlbumOriginalLanguage(accountSong.genres, title, artist);
     }
-    if (targetLang.empty() && cfg.allowJapanese && !ScopeConfig::ContainsCjkKanaOrHangul(accountSong->title)) {
+    if (targetLang.empty() && cfg.allowJapanese && !ScopeConfig::ContainsCjkKanaOrHangul(accountSong.title)) {
         bool hasCnKr = false;
-        for (const auto& g : accountSong->genres) if (ScopeConfig::IsChineseOrKoreanGenre(g)) hasCnKr = true;
+        for (const auto& g : accountSong.genres) if (ScopeConfig::IsChineseOrKoreanGenre(g)) hasCnKr = true;
         if (!hasCnKr) targetLang = "ja-JP";
     }
 
     if (targetLang.empty() || !cfg.IsLanguageAllowed(targetLang)) return std::nullopt;
     if (ScopeConfig::IsConflictingEnglishAliasForKnownLanguage(targetLang, knownArtistLang)) return std::nullopt;
+    // Never rewrite a track whose original title/artist already has CJK/Kana/Hangul into en-US
+    if (targetLang.rfind("en", 0) == 0 &&
+        (ScopeConfig::ContainsCjkKanaOrHangul(origArtist) || ScopeConfig::ContainsCjkKanaOrHangul(origTitle))) {
+        return std::nullopt;
+    }
 
     auto mapping = StorefrontForTargetLang(targetLang);
     if (!mapping) return std::nullopt;
@@ -1581,26 +2101,25 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
 
     std::optional<CatalogSong> localized;
     if (cfg.enableWebCatalogApi) {
-        localized = FetchWebCatalogSingle("/v1/catalog/" + targetSf + "/songs/" + accountSong->trackId + "?l=" + targetLang);
-        if (!accountSong->isrc.empty() &&
-            (!localized || ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, localized->title, accountSong->title))) {
+        localized = FetchWebCatalogSingle("/v1/catalog/" + targetSf + "/songs/" + accountSong.trackId + "?l=" + targetLang);
+        if (!accountSong.isrc.empty() &&
+            (!localized || ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, localized->title, accountSong.title))) {
             auto isrcCands = FetchWebCatalogSongs("/v1/catalog/" + targetSf + "/songs?filter[isrc]=" +
-                                                  UrlEncodeUtf8(accountSong->isrc) + "&l=" + targetLang);
-            // Multi-release ISRC disambiguation (album match + relaxed 15s duration tolerance + native script bonus)
-            std::wstring normAccAlbum = NormalizeComparableW(StripAlbumSuffix(accountSong->album));
+                                                  UrlEncodeUtf8(accountSong.isrc) + "&l=" + targetLang);
+            std::wstring normAccAlbum = NormalizeComparableW(StripAlbumSuffix(accountSong.album));
             int bestScore = -9999;
             const CatalogSong* bestIsrc = nullptr;
             for (const auto& c : isrcCands) {
-                if (ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, c.title, accountSong->title)) continue;
+                if (ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, c.title, accountSong.title)) continue;
                 int score = 0;
-                if (!accountSong->trackId.empty() && accountSong->trackId == c.trackId) score += 80;
+                if (!accountSong.trackId.empty() && accountSong.trackId == c.trackId) score += 80;
                 std::wstring cAlbum = NormalizeComparableW(StripAlbumSuffix(c.album));
                 if (!normAccAlbum.empty() && !cAlbum.empty()) {
                     if (cAlbum == normAccAlbum) score += 45;
                     else if (cAlbum.find(normAccAlbum) != std::wstring::npos || normAccAlbum.find(cAlbum) != std::wstring::npos) score += 22;
                 }
-                if (accountSong->durationMs > 1000 && c.durationMs > 1000) {
-                    int64_t diff = std::llabs(accountSong->durationMs - c.durationMs);
+                if (accountSong.durationMs > 1000 && c.durationMs > 1000) {
+                    int64_t diff = std::llabs(accountSong.durationMs - c.durationMs);
                     if (diff <= 2500) score += 30;
                     else if (diff <= 8000) score += 18;
                     else if (diff <= 15000) score += 8;
@@ -1621,10 +2140,9 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
             }
         }
 
-        // AM++ v1.7.6-beta global fallback: query "us" storefront with ?l={targetLang} when original storefront 404s.
         if (!localized && targetSf != "us") {
-            auto usLocalized = FetchWebCatalogSingle("/v1/catalog/us/songs/" + accountSong->trackId + "?l=" + targetLang);
-            if (usLocalized && !ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, usLocalized->title, accountSong->title)) {
+            auto usLocalized = FetchWebCatalogSingle("/v1/catalog/us/songs/" + accountSong.trackId + "?l=" + targetLang);
+            if (usLocalized && !ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, usLocalized->title, accountSong.title)) {
                 localized = std::move(usLocalized);
                 LogDebug(L"[Catalog] US 全球兜底命中: " + localized->title + L" - " + localized->artist);
             }
@@ -1632,15 +2150,15 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
     }
 
     if (!localized) {
-        localized = LookupItunes(accountSong->trackId, targetSf, targetItunesLang);
+        localized = LookupItunes(accountSong.trackId, targetSf, targetItunesLang);
     }
 
-    if (!localized && !accountSong->title.empty()) {
-        std::wstring q = accountSong->artist.empty() ? accountSong->title : (accountSong->title + L" " + accountSong->artist);
+    if (!localized && !accountSong.title.empty()) {
+        std::wstring q = accountSong.artist.empty() ? accountSong.title : (accountSong.title + L" " + accountSong.artist);
         std::vector<CatalogSong> targetCands;
         if (cfg.enableWebCatalogApi) targetCands = SearchWebCatalog(q, targetSf, targetLang, 8);
         if (targetCands.empty()) targetCands = SearchItunes(q, targetSf, targetItunesLang, 8);
-        localized = SelectBestCandidate(accountSong->title, accountSong->artist, accountSong->album, accountSong->durationMs, targetCands);
+        localized = SelectBestCandidate(accountSong.title, accountSong.artist, accountSong.album, accountSong.durationMs, targetCands);
     }
 
     if (!localized) return std::nullopt;
@@ -1651,13 +2169,125 @@ std::optional<ResolvedAlias> ResolveOriginalTrack(
     alias.artist = localized->artist;
     alias.album = localized->album;
     alias.trackId = localized->trackId;
-    alias.isrc = !localized->isrc.empty() ? localized->isrc : accountSong->isrc;
+    alias.isrc = !localized->isrc.empty() ? localized->isrc : accountSong.isrc;
 
     if (!IsAliasAcceptable(alias, title, artist, cfg)) {
         LogDebug(L"[过滤] 别名未通过校验: " + alias.title + L" - " + alias.artist);
         return std::nullopt;
     }
 
+    return alias;
+}
+
+std::optional<ResolvedAlias> ResolveSongByAdamId(
+    const std::string& adamId, const std::wstring& rawTitle, const std::wstring& rawArtist,
+    const std::wstring& rawAlbum, const ScopeConfig& cfg) {
+
+    if (!IsAllDigitsAscii(adamId)) return std::nullopt;
+
+    std::string knownArtistLang = rawArtist.empty() ? std::string() : g_cache.GetArtistLang(rawArtist);
+    bool isJpCtx = ScopeConfig::IsJapaneseLanguage(knownArtistLang) ||
+                   ScopeConfig::ContainsKana(rawTitle) ||
+                   ScopeConfig::ContainsKana(rawArtist) ||
+                   ScopeConfig::ContainsKana(rawAlbum);
+    bool shouldProbeJpHanArtist = cfg.allowJapanese && cfg.restoreJapaneseHanTitles &&
+                                  ScopeConfig::ContainsHan(rawArtist) &&
+                                  !ScopeConfig::ContainsKana(rawArtist) &&
+                                  !ScopeConfig::ContainsHangul(rawArtist) &&
+                                  isJpCtx;
+    bool shouldProbe = cfg.ShouldCorrectTitle(rawTitle) ||
+                       cfg.ShouldProbeEnglishCandidate(rawTitle, rawArtist) ||
+                       cfg.ShouldProbeJapaneseHanCandidate(rawTitle, rawArtist, isJpCtx) ||
+                       shouldProbeJpHanArtist ||
+                       (!TrimW(rawArtist).empty() && cfg.ShouldCorrectTitle(rawArtist));
+    if (!shouldProbe) {
+        return std::nullopt;
+    }
+
+    std::string sf = cfg.NormalizedStorefront();
+    auto [webLang, itunesLang] = DefaultLangForStorefront(sf);
+
+    std::optional<CatalogSong> accountSong;
+    if (cfg.enableWebCatalogApi) {
+        accountSong = FetchWebCatalogSingle("/v1/catalog/" + sf + "/songs/" + adamId + "?l=" + webLang);
+    }
+    if (!accountSong) {
+        accountSong = LookupItunes(adamId, sf, itunesLang);
+    }
+    if (!accountSong) {
+        return std::nullopt;
+    }
+
+    if (knownArtistLang.empty() && !accountSong->artist.empty()) {
+        knownArtistLang = g_cache.GetArtistLang(accountSong->artist);
+    }
+    return ResolveFromAccountSong(*accountSong, rawTitle.empty() ? accountSong->title : rawTitle,
+                                  rawArtist.empty() ? accountSong->artist : rawArtist, knownArtistLang, cfg);
+}
+
+std::optional<ResolvedAlias> ResolveAlbumByAdamId(
+    const std::string& adamId, const std::wstring& rawAlbumTitle, const std::wstring& rawArtist,
+    const ScopeConfig& cfg) {
+
+    if (!IsAllDigitsAscii(adamId) || !cfg.enableWebCatalogApi) return std::nullopt;
+
+    std::string knownArtistLang = rawArtist.empty() ? std::string() : g_cache.GetArtistLang(rawArtist);
+    bool isJpCtx = ScopeConfig::IsJapaneseLanguage(knownArtistLang) ||
+                   ScopeConfig::ContainsKana(rawAlbumTitle) ||
+                   ScopeConfig::ContainsKana(rawArtist);
+    bool shouldProbe = cfg.ShouldCorrectTitle(rawAlbumTitle) ||
+                       cfg.ShouldProbeEnglishCandidate(rawAlbumTitle, rawArtist) ||
+                       cfg.ShouldProbeJapaneseHanCandidate(rawAlbumTitle, rawArtist, isJpCtx) ||
+                       (!TrimW(rawArtist).empty() && cfg.ShouldCorrectTitle(rawArtist));
+    if (!shouldProbe) return std::nullopt;
+
+    std::string sf = cfg.NormalizedStorefront();
+    auto [webLang, itunesLang] = DefaultLangForStorefront(sf);
+    auto accountAlbum = FetchWebCatalogSingle("/v1/catalog/" + sf + "/albums/" + adamId + "?l=" + webLang);
+    if (!accountAlbum) return std::nullopt;
+
+    std::wstring accTitle = rawAlbumTitle.empty() ? accountAlbum->title : rawAlbumTitle;
+    std::wstring accArtist = rawArtist.empty() ? accountAlbum->artist : rawArtist;
+    if (knownArtistLang.empty() && !accArtist.empty()) {
+        knownArtistLang = g_cache.GetArtistLang(accArtist);
+    }
+
+    std::string targetLang = cfg.InferAlbumOriginalLanguage(accountAlbum->genres, accTitle, accArtist);
+    if (targetLang.empty() && !knownArtistLang.empty() && cfg.IsLanguageAllowed(knownArtistLang)) {
+        targetLang = knownArtistLang;
+    }
+    if (targetLang.empty() || !cfg.IsLanguageAllowed(targetLang)) return std::nullopt;
+    if (ScopeConfig::IsConflictingEnglishAliasForKnownLanguage(targetLang, knownArtistLang)) return std::nullopt;
+
+    // Prevent rewriting Asian/CJK-titled albums by Latin-named bands (e.g. FLOWER FLOWER "色 - EP",
+    // Creepy Nuts "堕天 - Daten - Single", DSPS "时间的产物") into en-US romanization/translation.
+    if (ScopeConfig::IsEnglishLanguage(targetLang) &&
+        ScopeConfig::ContainsHan(accTitle) &&
+        !ScopeConfig::ContainsHan(accArtist)) {
+        return std::nullopt;
+    }
+
+    auto mapping = StorefrontForTargetLang(targetLang);
+    if (!mapping) return std::nullopt;
+    auto [targetSf, targetItunesLang] = *mapping;
+
+    auto localized = FetchWebCatalogSingle("/v1/catalog/" + targetSf + "/albums/" + adamId + "?l=" + targetLang);
+    if (!localized && targetSf != "us") {
+        localized = FetchWebCatalogSingle("/v1/catalog/us/albums/" + adamId + "?l=" + targetLang);
+    }
+    if (!localized || localized->title.empty()) return std::nullopt;
+    if (ScopeConfig::IsSuspiciousJapaneseLatinFallback(targetLang, localized->title, accTitle)) return std::nullopt;
+
+    ResolvedAlias alias;
+    alias.language = targetLang;
+    alias.title = localized->title;
+    alias.artist = localized->artist;
+    alias.album = localized->title;
+    alias.trackId = adamId;
+
+    if (!IsAliasAcceptable(alias, accTitle, accArtist, cfg)) {
+        return std::nullopt;
+    }
     return alias;
 }
 
@@ -1675,7 +2305,6 @@ thread_local bool t_inOurUpdate = false;
 std::atomic<int64_t> g_lastDurationMs{0};
 std::atomic<uint64_t> g_trackGeneration{0};
 std::atomic<int> g_activeWorkers{0};
-std::atomic<bool> g_unloading{false};
 
 std::mutex g_stateMutex;
 std::wstring g_lastRawKey;
@@ -1907,8 +2536,13 @@ HRESULT STDMETHODCALLTYPE Hooked_DisplayUpdater_Update(void* pThis) {
         if (g_unloading.load() || gen != g_trackGeneration.load()) return;
 
         g_cache.Put(cacheKey, *resolved);
+        if (IsAllDigitsAscii(resolved->trackId)) {
+            g_cache.Put(L"id:" + Utf8ToWide(resolved->trackId), *resolved);
+        }
         g_cache.RememberArtistLang(parsed.cleanArtist, resolved->language);
         g_cache.RememberArtistLang(resolved->artist, resolved->language);
+        g_cache.RememberArtistAlias(parsed.cleanArtist, resolved->artist, resolved->language);
+        g_cache.RememberAlbumAlias(parsed.cleanAlbum, resolved->album, resolved->language);
 
         if (resolved->title == parsed.cleanTitle && resolved->artist == parsed.cleanArtist &&
             (resolved->album.empty() || resolved->album == parsed.cleanAlbum)) {
@@ -1922,7 +2556,7 @@ HRESULT STDMETHODCALLTYPE Hooked_DisplayUpdater_Update(void* pThis) {
                 t_inOurUpdate = true;
                 Original_DisplayUpdater_Update(pThis);
                 t_inOurUpdate = false;
-                LogDebug(L"[原地修正] " + parsed.cleanTitle + L" - " + parsed.cleanArtist +
+                LogDebug(L"[SMTC 原地修正] " + parsed.cleanTitle + L" - " + parsed.cleanArtist +
                          L" ==> " + resolved->title + L" - " + resolved->artist +
                          L" (" + Utf8ToWide(resolved->language) + L")");
             }
@@ -1932,8 +2566,1656 @@ HRESULT STDMETHODCALLTYPE Hooked_DisplayUpdater_Update(void* pThis) {
     return hr;
 }
 
+// ============================================================================
+// In-App WinRT UI Rewriter (NowPlayingItem + Lockups + Links + Async INPC Refresh)
+// ============================================================================
+
+namespace InAppUi {
+
+static const GUID kIidIUnknown = {
+    0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
+};
+static const GUID IID_IActivationFactory = {
+    0x00000035, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}
+};
+// Microsoft.UI.Xaml.IWindow [61f0ec79-5d52-56b5-86fb-40fa4af288b0]
+static const GUID IID_IWindow = {
+    0x61f0ec79, 0x5d52, 0x56b5, {0x86, 0xfb, 0x40, 0xfa, 0x4a, 0xf2, 0x88, 0xb0}
+};
+// Microsoft.UI.Xaml.IFrameworkElement [fe08f13d-dc6a-5495-ad44-c2d8d21863b0]
+static const GUID IID_IFrameworkElement = {
+    0xfe08f13d, 0xdc6a, 0x5495, {0xad, 0x44, 0xc2, 0xd8, 0xd2, 0x18, 0x63, 0xb0}
+};
+// Microsoft.UI.Xaml.Data.INotifyPropertyChanged [90b17601-b065-586e-83d9-9adc3a695284]
+static const GUID IID_INotifyPropertyChanged = {
+    0x90b17601, 0xb065, 0x586e, {0x83, 0xd9, 0x9a, 0xdc, 0x3a, 0x69, 0x52, 0x84}
+};
+// Microsoft.UI.Xaml.Data.IPropertyChangedEventArgsFactory [7c0c27a8-0b41-5070-b160-fc9ae960a36c]
+static const GUID IID_IPropertyChangedEventArgsFactory = {
+    0x7c0c27a8, 0x0b41, 0x5070, {0xb1, 0x60, 0xfc, 0x9a, 0xe9, 0x60, 0xa3, 0x6c}
+};
+// AMP.Services.IPlayerStatics [34d100f9-0f0a-5980-8f04-7af57fdb29b0]
+static const GUID IID_IPlayerStatics = {
+    0x34d100f9, 0x0f0a, 0x5980, {0x8f, 0x04, 0x7a, 0xf5, 0x7f, 0xdb, 0x29, 0xb0}
+};
+// AMP.Services.IPlayer [17d33871-0f1a-5864-a0b3-4923c9d4aa79]
+static const GUID IID_IPlayer = {
+    0x17d33871, 0x0f1a, 0x5864, {0xa0, 0xb3, 0x49, 0x23, 0xc9, 0xd4, 0xaa, 0x79}
+};
+// AMP.Services.CommonModels.INowPlayingItem [ef795f24-429f-5d31-a8af-d7ce387602f0]
+static const GUID IID_INowPlayingItem = {
+    0xef795f24, 0x429f, 0x5d31, {0xa8, 0xaf, 0xd7, 0xce, 0x38, 0x76, 0x02, 0xf0}
+};
+// AMP.Services.CommonModels.ITitledComponent [29691940-53dc-5c20-942f-29eb78f38f1f]
+static const GUID IID_ITitledComponent = {
+    0x29691940, 0x53dc, 0x5c20, {0x94, 0x2f, 0x29, 0xeb, 0x78, 0xf3, 0x8f, 0x1f}
+};
+// AMP.Services.CommonModels.ILockup [9fe979c2-14fe-57af-af3a-5a23505f16ff]
+static const GUID IID_ILockup = {
+    0x9fe979c2, 0x14fe, 0x57af, {0xaf, 0x3a, 0x5a, 0x23, 0x50, 0x5f, 0x16, 0xff}
+};
+// AMP.Services.CommonModels.ITrackLockup [f455522c-6129-530a-8c00-adb0b031e0f6]
+static const GUID IID_ITrackLockup = {
+    0xf455522c, 0x6129, 0x530a, {0x8c, 0x00, 0xad, 0xb0, 0xb0, 0x31, 0xe0, 0xf6}
+};
+// AMP.Services.CommonModels.IPlaylistTrackLockup [363e6975-6243-598c-8523-f57993af361f]
+static const GUID IID_IPlaylistTrackLockup = {
+    0x363e6975, 0x6243, 0x598c, {0x85, 0x23, 0xf5, 0x79, 0x93, 0xaf, 0x36, 0x1f}
+};
+// AMP.Services.CommonModels.IAttributedLinkList [7d6a6f62-e45a-5ca8-bf1a-4a1ad4eec1ae]
+static const GUID IID_IAttributedLinkList = {
+    0x7d6a6f62, 0xe45a, 0x5ca8, {0xbf, 0x1a, 0x4a, 0x1a, 0xd4, 0xee, 0xc1, 0xae}
+};
+// AMP.Services.CommonModels.ILink [8f0e929b-813f-580f-a383-5e82ec868c9a]
+static const GUID IID_ILink = {
+    0x8f0e929b, 0x813f, 0x580f, {0xa3, 0x83, 0x5e, 0x82, 0xec, 0x86, 0x8c, 0x9a}
+};
+// Windows.Foundation.Collections.IVector<AMP.Services.CommonModels.Link> [e6e3ced7-8158-5d1f-a17d-4f9ca9270679]
+static const GUID IID_IVector_Link = {
+    0xe6e3ced7, 0x8158, 0x5d1f, {0xa1, 0x7d, 0x4f, 0x9c, 0xa9, 0x27, 0x06, 0x79}
+};
+// Windows.Foundation.Collections.IVectorView<AMP.Services.CommonModels.Link> [f20c6bb4-a897-598d-a388-4ea53d053aec]
+static const GUID IID_IVectorView_Link = {
+    0xf20c6bb4, 0xa897, 0x598d, {0xa3, 0x88, 0x4e, 0xa5, 0x3d, 0x05, 0x3a, 0xec}
+};
+// Windows.Foundation.Collections.IObservableVector<AMP.Services.CommonModels.Link> [0d033c39-1e39-5b6a-8fbf-478ccf4bfc8e]
+static const GUID IID_IObservableVector_Link = {
+    0x0d033c39, 0x1e39, 0x5b6a, {0x8f, 0xbf, 0x47, 0x8c, 0xcf, 0x4b, 0xfc, 0x8e}
+};
+// Windows.Foundation.Collections.IVectorChangedEventArgs [575933df-34fe-4480-af15-07691f3d5d9b]
+static const GUID IID_IVectorChangedEventArgs = {
+    0x575933df, 0x34fe, 0x4480, {0xaf, 0x15, 0x07, 0x69, 0x1f, 0x3d, 0x5d, 0x9b}
+};
+// IInspectable [AF86E2E0-B12D-4c6a-9C5A-D7AA65101E90]
+static const GUID kIidIInspectable = {
+    0xaf86e2e0, 0xb12d, 0x4c6a, {0x9c, 0x5a, 0xd7, 0xaa, 0x65, 0x10, 0x1e, 0x90}
+};
+
+struct ResetVectorChangedEventArgs {
+    struct Vtbl {
+        HRESULT(STDMETHODCALLTYPE* QueryInterface)(ResetVectorChangedEventArgs*, REFIID, void**);
+        ULONG(STDMETHODCALLTYPE* AddRef)(ResetVectorChangedEventArgs*);
+        ULONG(STDMETHODCALLTYPE* Release)(ResetVectorChangedEventArgs*);
+        HRESULT(STDMETHODCALLTYPE* GetIids)(ResetVectorChangedEventArgs*, ULONG*, IID**);
+        HRESULT(STDMETHODCALLTYPE* GetRuntimeClassName)(ResetVectorChangedEventArgs*, HSTRING*);
+        HRESULT(STDMETHODCALLTYPE* GetTrustLevel)(ResetVectorChangedEventArgs*, int*);
+        HRESULT(STDMETHODCALLTYPE* get_CollectionChange)(ResetVectorChangedEventArgs*, int*);
+        HRESULT(STDMETHODCALLTYPE* get_Index)(ResetVectorChangedEventArgs*, uint32_t*);
+    };
+
+    const Vtbl* lpVtbl = &kVtbl;
+    std::atomic<ULONG> refCount{1};
+
+    static HRESULT STDMETHODCALLTYPE QI(ResetVectorChangedEventArgs* self, REFIID riid, void** ppv) {
+        if (!ppv) return E_POINTER;
+        if (IsEqualGUID(riid, kIidIUnknown) || IsEqualGUID(riid, kIidIInspectable) ||
+            IsEqualGUID(riid, IID_IVectorChangedEventArgs)) {
+            *ppv = self;
+            AddRefImpl(self);
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    static ULONG STDMETHODCALLTYPE AddRefImpl(ResetVectorChangedEventArgs* self) {
+        return self->refCount.fetch_add(1) + 1;
+    }
+    static ULONG STDMETHODCALLTYPE ReleaseImpl(ResetVectorChangedEventArgs* self) {
+        ULONG r = self->refCount.fetch_sub(1) - 1;
+        if (r == 0) delete self;
+        return r;
+    }
+    static HRESULT STDMETHODCALLTYPE GetIidsImpl(ResetVectorChangedEventArgs*, ULONG* count, IID** iids) {
+        if (count) *count = 0;
+        if (iids) *iids = nullptr;
+        return S_OK;
+    }
+    static HRESULT STDMETHODCALLTYPE GetRuntimeClassNameImpl(ResetVectorChangedEventArgs*, HSTRING* name) {
+        if (name) *name = nullptr;
+        return S_OK;
+    }
+    static HRESULT STDMETHODCALLTYPE GetTrustLevelImpl(ResetVectorChangedEventArgs*, int* level) {
+        if (level) *level = 0;
+        return S_OK;
+    }
+    static HRESULT STDMETHODCALLTYPE GetCollectionChangeImpl(ResetVectorChangedEventArgs*, int* change) {
+        if (change) *change = 0; // CollectionChange::Reset
+        return S_OK;
+    }
+    static HRESULT STDMETHODCALLTYPE GetIndexImpl(ResetVectorChangedEventArgs*, uint32_t* index) {
+        if (index) *index = 0;
+        return S_OK;
+    }
+
+    static inline const Vtbl kVtbl = {
+        &QI, &AddRefImpl, &ReleaseImpl, &GetIidsImpl,
+        &GetRuntimeClassNameImpl, &GetTrustLevelImpl,
+        &GetCollectionChangeImpl, &GetIndexImpl
+    };
+};
+// AMP.Services.CommonModels.IArtistDetailHeader [09605c79-fccd-5521-945e-84e7dce72e89]
+static const GUID IID_IArtistDetailHeader = {
+    0x09605c79, 0xfccd, 0x5521, {0x94, 0x5e, 0x84, 0xe7, 0xdc, 0xe7, 0x2e, 0x89}
+};
+// AMP.Services.CommonModels.IContentDescriptorDriven [0db3eb30-b156-5201-ac4a-1326648c307b]
+static const GUID IID_IContentDescriptorDriven = {
+    0x0db3eb30, 0xb156, 0x5201, {0xac, 0x4a, 0x13, 0x26, 0x64, 0x8c, 0x30, 0x7b}
+};
+// AMP.Services.CommonModels.IContentDescriptor [659506eb-e228-5a4a-b8a4-0af7125fb4e5]
+static const GUID IID_IContentDescriptor = {
+    0x659506eb, 0xe228, 0x5a4a, {0xb8, 0xa4, 0x0a, 0xf7, 0x12, 0x5f, 0xb4, 0xe5}
+};
+// AMP.Services.CommonModels.IContentPageViewModel [e23cef91-1308-50a6-a389-9e917b063373]
+static const GUID IID_IContentPageViewModel = {
+    0xe23cef91, 0x1308, 0x50a6, {0xa3, 0x89, 0x9e, 0x91, 0x7b, 0x06, 0x33, 0x73}
+};
+// AMP.Services.CommonModels.IPage [5b9cb60b-1f4a-53cf-b616-9d8d5a27c1f9]
+static const GUID IID_IPage = {
+    0x5b9cb60b, 0x1f4a, 0x53cf, {0xb6, 0x16, 0x9d, 0x8d, 0x5a, 0x27, 0xc1, 0xf9}
+};
+// AMP.Services.CommonModels.IComponentModelContainer [e4d9e42b-143e-55a0-b149-346a4aa1d6b4]
+static const GUID IID_IComponentModelContainer = {
+    0xe4d9e42b, 0x143e, 0x55a0, {0xb1, 0x49, 0x34, 0x6a, 0x4a, 0xa1, 0xd6, 0xb4}
+};
+
+std::wstring HStringToWide(HSTRING h) {
+    if (!h || !g_winrt.WindowsGetStringRawBuffer) return L"";
+    UINT32 len = 0;
+    PCWSTR buf = g_winrt.WindowsGetStringRawBuffer(h, &len);
+    return (buf && len > 0) ? std::wstring(buf, len) : std::wstring();
+}
+
+std::wstring ConsumeHString(HSTRING h) {
+    std::wstring s = HStringToWide(h);
+    if (h && g_winrt.WindowsDeleteString) g_winrt.WindowsDeleteString(h);
+    return s;
+}
+
+std::wstring GetRuntimeClassName(void* obj) {
+    if (!obj) return L"";
+    using GetClassNameFn = HRESULT(STDMETHODCALLTYPE*)(void*, HSTRING*);
+    HSTRING h = nullptr;
+    if (FAILED(GetVtableMethod<GetClassNameFn>(obj, 4)(obj, &h)) || !h) return L"";
+    return ConsumeHString(h);
+}
+
+std::wstring ShortAmpClassName(const std::wstring& cls) {
+    constexpr wchar_t kPrefix[] = L"AMP.Services.CommonModels.";
+    if (cls.rfind(kPrefix, 0) == 0) return cls.substr(wcslen(kPrefix));
+    return cls;
+}
+
+void* GetComIdentity(void* obj) {
+    if (!obj) return nullptr;
+    IUnknown* unk = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(kIidIUnknown, reinterpret_cast<void**>(&unk))) && unk) {
+        void* id = unk;
+        unk->Release();
+        return id;
+    }
+    return obj;
+}
+
+struct DescriptorInfo {
+    std::string adamId;
+    bool hasCloud = false;
+    bool isAlbum = false;
+    bool isArtist = false;
+};
+
+std::atomic<bool> g_descProbeLogged{false};
+
+DescriptorInfo ReadDescriptor(void* obj) {
+    DescriptorInfo info;
+    if (!obj) return info;
+    void* driven = nullptr;
+    if (FAILED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IContentDescriptorDriven, &driven)) || !driven) {
+        return info;
+    }
+    using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
+    void* desc = nullptr;
+    if (SUCCEEDED(GetVtableMethod<GetObjFn>(driven, 6)(driven, &desc)) && desc) {
+        void* idesc = nullptr;
+        if (SUCCEEDED(reinterpret_cast<IUnknown*>(desc)->QueryInterface(IID_IContentDescriptor, &idesc)) && idesc) {
+            using GetBoolFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint8_t*);
+            using GetHStrFn = HRESULT(STDMETHODCALLTYPE*)(void*, HSTRING*);
+            uint8_t hc = 0, ia = 0, iar = 0;
+            GetVtableMethod<GetBoolFn>(idesc, 6)(idesc, &hc);
+            GetVtableMethod<GetBoolFn>(idesc, 11)(idesc, &ia);
+            GetVtableMethod<GetBoolFn>(idesc, 12)(idesc, &iar);
+            info.hasCloud = hc != 0;
+            info.isAlbum = ia != 0;
+            info.isArtist = iar != 0;
+
+            HSTRING hAdam = nullptr;
+            if (SUCCEEDED(GetVtableMethod<GetHStrFn>(idesc, 21)(idesc, &hAdam)) && hAdam) {
+                info.adamId = WideToUtf8(ConsumeHString(hAdam));
+            }
+            if (!IsAllDigitsAscii(info.adamId)) {
+                std::string canon;
+                HSTRING hCanon = nullptr;
+                if (SUCCEEDED(GetVtableMethod<GetHStrFn>(idesc, 22)(idesc, &hCanon)) && hCanon) {
+                    canon = WideToUtf8(ConsumeHString(hCanon));
+                }
+                if (IsAllDigitsAscii(canon)) {
+                    info.adamId = canon;
+                } else if (!info.adamId.empty() || !canon.empty()) {
+                    if (!g_descProbeLogged.exchange(true)) {
+                        LogDebug(L"[UI][DescProbe] class=" + ShortAmpClassName(GetRuntimeClassName(obj)) +
+                                 L" adamId=" + Utf8ToWide(info.adamId) +
+                                 L" canonicalId=" + Utf8ToWide(canon) +
+                                 L" hasCloud=" + std::to_wstring(info.hasCloud ? 1 : 0));
+                    }
+                }
+            }
+            reinterpret_cast<IUnknown*>(idesc)->Release();
+        }
+        reinterpret_cast<IUnknown*>(desc)->Release();
+    }
+    reinterpret_cast<IUnknown*>(driven)->Release();
+    return info;
+}
+
+void* GetAmpServicesFactory(const std::wstring& className) {
+    ScopedHString hClass(className);
+    void* factory = nullptr;
+    if (SUCCEEDED(g_winrt.RoGetActivationFactory(hClass.Get(), IID_IActivationFactory, &factory)) && factory) {
+        return factory;
+    }
+    HMODULE svcMod = GetModuleHandleW(L"AMP.Services.dll");
+    if (!svcMod) return nullptr;
+    using DllGetActivationFactoryFn = HRESULT(WINAPI*)(HSTRING, void**);
+    auto fn = reinterpret_cast<DllGetActivationFactoryFn>(GetProcAddress(svcMod, "DllGetActivationFactory"));
+    if (!fn) return nullptr;
+    if (SUCCEEDED(fn(hClass.Get(), &factory)) && factory) return factory;
+    return nullptr;
+}
+
+// ============================================================================
+// UI Bridge, INPC Subscriptions & Bounded Async Resolver Pool
+// ============================================================================
+
+constexpr UINT WM_APP_NOTIFY_PROP_CHANGED = WM_APP + 101;
+constexpr UINT WM_APP_NOTIFY_VEC_CHANGED = WM_APP + 102;
+std::atomic<bool> g_uiBootstrapped{false};
+HWND g_uiBridgeHwnd = nullptr;
+void* g_pceaFactory = nullptr;
+
+struct PropChangedSub {
+    int64_t token;
+    void* handler; // PropertyChangedEventHandler* or VectorChangedEventHandler* (AddRef'd)
+};
+
+std::mutex g_inpcMutex;
+std::unordered_map<void*, std::vector<PropChangedSub>> g_inpcSubs;
+
+std::mutex g_vecMutex;
+std::unordered_map<void*, std::vector<PropChangedSub>> g_vecSubs;
+
+struct UiNotifyTask {
+    void* identity;
+    std::vector<std::wstring> propNames;
+};
+std::mutex g_uiTasksMutex;
+std::vector<UiNotifyTask> g_uiTasks;
+std::vector<void*> g_vecNotifyTasks;
+
+enum class UiJobKind { SongByAdamId, AlbumByAdamId, SongByText };
+struct UiResolveJob {
+    UiJobKind kind;
+    std::wstring cacheKey;
+    std::string adamId;
+    std::wstring rawTitle;
+    std::wstring rawArtist;
+    std::vector<std::wstring> rawArtists;
+    std::wstring rawAlbum;
+    void* notifyIdentity = nullptr;
+    void* notifySubLinksIdentity = nullptr;
+    std::vector<std::wstring> notifyProps;
+};
+
+std::mutex g_jobMutex;
+std::condition_variable g_jobCv;
+std::deque<UiResolveJob> g_jobQueue;
+std::unordered_set<std::wstring> g_inflightJobs;
+
+enum class HookKind { Getter, PutDataContext, AddPropChanged, RemovePropChanged, AddVecChanged, RemoveVecChanged };
+enum class GetterRole { GenericTitle, NowPlayingTitle, NowPlayingSubtitle, NowPlayingArtist, NowPlayingAlbum, LinkTitle, ArtistHeaderTitle };
+
+struct PendingHook {
+    void* targetFn;
+    std::wstring tag;
+    HookKind kind = HookKind::Getter;
+    GetterRole role = GetterRole::GenericTitle;
+};
+
+std::mutex g_pendingMutex;
+std::unordered_set<void*> g_knownHookAddrs;
+std::vector<PendingHook> g_pendingHooks;
+
+thread_local bool t_inUiHook = false;
+
+void QueueHook(void* targetFn, const std::wstring& tag, HookKind kind = HookKind::Getter, GetterRole role = GetterRole::GenericTitle) {
+    if (!targetFn) return;
+    std::lock_guard<std::mutex> lock(g_pendingMutex);
+    if (!g_knownHookAddrs.insert(targetFn).second) return;
+    g_pendingHooks.push_back({targetFn, tag, kind, role});
+}
+
+void PostPropertyChanged(void* identity, std::vector<std::wstring> propNames) {
+    if (!identity || !g_uiBridgeHwnd || g_unloading.load()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_inpcMutex);
+        auto it = g_inpcSubs.find(identity);
+        if (it == g_inpcSubs.end() || it->second.empty()) return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_uiTasksMutex);
+        g_uiTasks.push_back({identity, std::move(propNames)});
+    }
+    PostMessageW(g_uiBridgeHwnd, WM_APP_NOTIFY_PROP_CHANGED, 0, 0);
+}
+
+void PostVectorChanged(void* vecIdentity) {
+    if (!vecIdentity || !g_uiBridgeHwnd || g_unloading.load()) return;
+    {
+        std::lock_guard<std::mutex> lock(g_vecMutex);
+        auto it = g_vecSubs.find(vecIdentity);
+        if (it == g_vecSubs.end() || it->second.empty()) return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_uiTasksMutex);
+        g_vecNotifyTasks.push_back(vecIdentity);
+    }
+    PostMessageW(g_uiBridgeHwnd, WM_APP_NOTIFY_VEC_CHANGED, 0, 0);
+}
+
+void FirePropertyChangedOnUiThread(void* identity, const std::vector<std::wstring>& propNames) {
+    if (!identity || !g_pceaFactory || g_unloading.load()) return;
+
+    std::vector<void*> handlers;
+    {
+        std::lock_guard<std::mutex> lock(g_inpcMutex);
+        auto it = g_inpcSubs.find(identity);
+        if (it == g_inpcSubs.end() || it->second.empty()) return;
+        for (const auto& sub : it->second) {
+            if (sub.handler) {
+                reinterpret_cast<IUnknown*>(sub.handler)->AddRef();
+                handlers.push_back(sub.handler);
+            }
+        }
+    }
+    if (handlers.empty()) return;
+
+    using CreateArgsFn = HRESULT(STDMETHODCALLTYPE*)(void*, HSTRING, void*, void**, void**);
+    using InvokeHandlerFn = HRESULT(STDMETHODCALLTYPE*)(void*, void*, void*);
+
+    for (const auto& prop : propNames) {
+        ScopedHString hProp(prop);
+        void* inner = nullptr;
+        void* args = nullptr;
+        HRESULT hr = GetVtableMethod<CreateArgsFn>(g_pceaFactory, 6)(
+            g_pceaFactory, hProp.Get(), nullptr, &inner, &args);
+        if (SUCCEEDED(hr) && args) {
+            for (void* h : handlers) {
+                GetVtableMethod<InvokeHandlerFn>(h, 3)(h, identity, args);
+            }
+            reinterpret_cast<IUnknown*>(args)->Release();
+        }
+        if (inner) reinterpret_cast<IUnknown*>(inner)->Release();
+    }
+
+    for (void* h : handlers) {
+        reinterpret_cast<IUnknown*>(h)->Release();
+    }
+}
+
+void FireVectorChangedOnUiThread(void* vecIdentity) {
+    if (!vecIdentity || g_unloading.load()) return;
+
+    std::vector<void*> handlers;
+    {
+        std::lock_guard<std::mutex> lock(g_vecMutex);
+        auto it = g_vecSubs.find(vecIdentity);
+        if (it == g_vecSubs.end() || it->second.empty()) return;
+        for (const auto& sub : it->second) {
+            if (sub.handler) {
+                reinterpret_cast<IUnknown*>(sub.handler)->AddRef();
+                handlers.push_back(sub.handler);
+            }
+        }
+    }
+    if (handlers.empty()) return;
+
+    void* obsVec = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(vecIdentity)->QueryInterface(IID_IObservableVector_Link, &obsVec)) && obsVec) {
+        auto* args = new ResetVectorChangedEventArgs();
+        using InvokeVecHandlerFn = HRESULT(STDMETHODCALLTYPE*)(void*, void*, void*);
+        for (void* h : handlers) {
+            GetVtableMethod<InvokeVecHandlerFn>(h, 3)(h, obsVec, args);
+        }
+        ResetVectorChangedEventArgs::ReleaseImpl(args);
+        reinterpret_cast<IUnknown*>(obsVec)->Release();
+    }
+
+    for (void* h : handlers) {
+        reinterpret_cast<IUnknown*>(h)->Release();
+    }
+}
+
+LRESULT CALLBACK UiBridgeWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (msg == WM_APP_NOTIFY_PROP_CHANGED && !g_unloading.load()) {
+        std::vector<UiNotifyTask> tasks;
+        {
+            std::lock_guard<std::mutex> lock(g_uiTasksMutex);
+            tasks.swap(g_uiTasks);
+        }
+        for (const auto& task : tasks) {
+            FirePropertyChangedOnUiThread(task.identity, task.propNames);
+        }
+        return 0;
+    }
+    if (msg == WM_APP_NOTIFY_VEC_CHANGED && !g_unloading.load()) {
+        std::vector<void*> vecTasks;
+        {
+            std::lock_guard<std::mutex> lock(g_uiTasksMutex);
+            vecTasks.swap(g_vecNotifyTasks);
+        }
+        for (void* vecId : vecTasks) {
+            FireVectorChangedOnUiThread(vecId);
+        }
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void EnqueueResolveJob(UiResolveJob job, bool highPriority) {
+    if (g_unloading.load() || job.cacheKey.empty()) return;
+    if (g_cache.IsNegativelyCached(job.cacheKey)) return;
+    {
+        std::lock_guard<std::mutex> lock(g_jobMutex);
+        if (!g_inflightJobs.insert(job.cacheKey).second) return;
+        if (g_jobQueue.size() >= 128) {
+            g_inflightJobs.erase(g_jobQueue.back().cacheKey);
+            g_jobQueue.pop_back();
+        }
+        if (highPriority) g_jobQueue.push_front(std::move(job));
+        else g_jobQueue.push_back(std::move(job));
+    }
+    g_jobCv.notify_one();
+}
+
+void ResolverWorkerLoop() {
+    while (!g_unloading.load()) {
+        UiResolveJob job;
+        {
+            std::unique_lock<std::mutex> lock(g_jobMutex);
+            g_jobCv.wait(lock, []() { return g_unloading.load() || !g_jobQueue.empty(); });
+            if (g_unloading.load()) break;
+            job = std::move(g_jobQueue.front());
+            g_jobQueue.pop_front();
+        }
+
+        ScopeConfig cfg;
+        {
+            std::lock_guard<std::mutex> lock(g_configMutex);
+            cfg = g_config;
+        }
+
+        if (cfg.enableInAppUiRewrite && !g_unloading.load()) {
+            t_lastSearchRateLimited = false;
+            std::optional<ResolvedAlias> resolved;
+            if (job.kind == UiJobKind::SongByAdamId) {
+                resolved = ResolveSongByAdamId(job.adamId, job.rawTitle, job.rawArtist, job.rawAlbum, cfg);
+            } else if (job.kind == UiJobKind::AlbumByAdamId) {
+                resolved = ResolveAlbumByAdamId(job.adamId, job.rawTitle, job.rawArtist, cfg);
+            } else {
+                resolved = ResolveOriginalTrack(job.rawTitle, job.rawArtist, job.rawAlbum, 0, cfg);
+            }
+
+            if (resolved) {
+                g_cache.Put(job.cacheKey, *resolved);
+                if (job.kind != UiJobKind::AlbumByAdamId) {
+                    if (!job.rawTitle.empty()) {
+                        std::wstring textKey = ToLowerW(TrimW(job.rawTitle)) + L"|" +
+                                               ToLowerW(TrimW(job.rawArtist)) + L"|" +
+                                               ToLowerW(TrimW(job.rawAlbum));
+                        if (textKey != job.cacheKey) g_cache.Put(textKey, *resolved);
+                        // Also index under resolved->artist so album-page resolutions (where rawArtist is empty) hit in playlists & SMTC
+                        if (job.rawArtist.empty() && !resolved->artist.empty()) {
+                            std::wstring resKey = ToLowerW(TrimW(job.rawTitle)) + L"|" +
+                                                  ToLowerW(TrimW(resolved->artist)) + L"|";
+                            if (resKey != job.cacheKey && resKey != textKey) g_cache.Put(resKey, *resolved);
+                        }
+                    }
+                    if (!job.adamId.empty()) {
+                        std::wstring idKey = L"id:" + Utf8ToWide(job.adamId);
+                        if (idKey != job.cacheKey) g_cache.Put(idKey, *resolved);
+                    }
+                }
+                bool artistAliasAdded = false;
+                if (!job.rawArtists.empty()) {
+                    for (const auto& ra : job.rawArtists) {
+                        g_cache.RememberArtistLang(ra, resolved->language);
+                    }
+                    artistAliasAdded = g_cache.RememberArtistAliasesFromList(job.rawArtists, resolved->artist, resolved->language);
+                } else if (!job.rawArtist.empty()) {
+                    g_cache.RememberArtistLang(job.rawArtist, resolved->language);
+                    artistAliasAdded = g_cache.RememberArtistAlias(job.rawArtist, resolved->artist, resolved->language);
+                }
+                if (!resolved->artist.empty()) {
+                    g_cache.RememberArtistLang(resolved->artist, resolved->language);
+                }
+                if (job.kind == UiJobKind::AlbumByAdamId) {
+                    g_cache.RememberAlbumAlias(job.rawTitle, resolved->title, resolved->language);
+                } else if (!job.rawAlbum.empty() && !resolved->album.empty()) {
+                    g_cache.RememberAlbumAlias(job.rawAlbum, resolved->album, resolved->language);
+                }
+
+                bool changed = (resolved->title != job.rawTitle) ||
+                               (!job.rawArtist.empty() && !resolved->artist.empty() && resolved->artist != job.rawArtist) ||
+                               (!job.rawAlbum.empty() && !resolved->album.empty() && resolved->album != job.rawAlbum) ||
+                               artistAliasAdded;
+                if (changed) {
+                    LogDebug(L"[UI 原地修正] " + job.rawTitle +
+                             (job.rawArtist.empty() ? L"" : (L" - " + job.rawArtist)) +
+                             L" ==> " + resolved->title +
+                             (resolved->artist.empty() ? L"" : (L" - " + resolved->artist)) +
+                             L" (" + Utf8ToWide(resolved->language) + L")");
+                    if (job.notifyIdentity) {
+                        PostPropertyChanged(job.notifyIdentity, job.notifyProps);
+                    }
+                    if (job.notifySubLinksIdentity) {
+                        PostVectorChanged(job.notifySubLinksIdentity);
+                    }
+                } else {
+                    g_cache.PutNegative(job.cacheKey, /*isTransient=*/false);
+                }
+            } else {
+                g_cache.PutNegative(job.cacheKey, /*isTransient=*/t_lastSearchRateLimited);
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_jobMutex);
+            g_inflightJobs.erase(job.cacheKey);
+        }
+    }
+}
+
+// ============================================================================
+// Helper: Read raw fields from NowPlayingItem or TrackLockup (under t_inUiHook)
+// ============================================================================
+
+void ReadNowPlayingRawFields(void* obj, std::wstring& outTitle, std::wstring& outArtist, std::wstring& outAlbum) {
+    using GetHStrFn = HRESULT(STDMETHODCALLTYPE*)(void*, HSTRING*);
+    void* ititled = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_ITitledComponent, &ititled)) && ititled) {
+        HSTRING h = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetHStrFn>(ititled, 6)(ititled, &h)) && h) outTitle = ConsumeHString(h);
+        reinterpret_cast<IUnknown*>(ititled)->Release();
+    }
+    void* inp = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_INowPlayingItem, &inp)) && inp) {
+        HSTRING hArt = nullptr, hAlb = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetHStrFn>(inp, 7)(inp, &hArt)) && hArt) outArtist = ConsumeHString(hArt);
+        if (SUCCEEDED(GetVtableMethod<GetHStrFn>(inp, 8)(inp, &hAlb)) && hAlb) outAlbum = ConsumeHString(hAlb);
+        reinterpret_cast<IUnknown*>(inp)->Release();
+    }
+}
+
+void ReadAllLinkTitlesFromCollection(void* maybeListOrVec, int depth, std::vector<std::wstring>& outTitles) {
+    if (!maybeListOrVec || depth > 3 || outTitles.size() >= 8) return;
+    void* ilink = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_ILink, &ilink)) && ilink) {
+        using GetHStrFn = HRESULT(STDMETHODCALLTYPE*)(void*, HSTRING*);
+        HSTRING h = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetHStrFn>(ilink, 8)(ilink, &h)) && h) {
+            std::wstring s = TrimW(ConsumeHString(h));
+            if (!s.empty() && !TrackCache::IsMetadataSubtitleNotArtist(s)) {
+                outTitles.push_back(std::move(s));
+            }
+        }
+        reinterpret_cast<IUnknown*>(ilink)->Release();
+        return;
+    }
+
+    void* attrList = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_IAttributedLinkList, &attrList)) && attrList) {
+        using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
+        void* linksVec = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(attrList, 6)(attrList, &linksVec)) && linksVec) {
+            ReadAllLinkTitlesFromCollection(linksVec, depth + 1, outTitles);
+            reinterpret_cast<IUnknown*>(linksVec)->Release();
+        }
+        reinterpret_cast<IUnknown*>(attrList)->Release();
+        return;
+    }
+
+    // IObservableVector<Link> only has add/remove_VectorChanged at slots 6/7; QI IVector<Link> / IVectorView<Link> for GetAt/get_Size!
+    void* vec = nullptr;
+    bool ownedVec = false;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_IVector_Link, &vec)) && vec) {
+        ownedVec = true;
+    } else if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_IVectorView_Link, &vec)) && vec) {
+        ownedVec = true;
+    } else {
+        vec = maybeListOrVec;
+    }
+
+    using GetSizeFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint32_t*);
+    using GetAtFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint32_t, void**);
+    uint32_t count = 0;
+    if (SUCCEEDED(GetVtableMethod<GetSizeFn>(vec, 7)(vec, &count)) && count > 0) {
+        uint32_t limit = count > 8 ? 8 : count;
+        for (uint32_t i = 0; i < limit && outTitles.size() < 8; ++i) {
+            void* elem = nullptr;
+            if (SUCCEEDED(GetVtableMethod<GetAtFn>(vec, 6)(vec, i, &elem)) && elem) {
+                ReadAllLinkTitlesFromCollection(elem, depth + 1, outTitles);
+                reinterpret_cast<IUnknown*>(elem)->Release();
+            }
+        }
+    }
+    if (ownedVec) reinterpret_cast<IUnknown*>(vec)->Release();
+}
+
+std::vector<std::wstring> ReadLockupAllArtists(void* obj, void** outSubLinksIdentity = nullptr) {
+    if (outSubLinksIdentity) *outSubLinksIdentity = nullptr;
+    std::vector<std::wstring> artists;
+    void* ilockup = nullptr;
+    if (FAILED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_ILockup, &ilockup)) || !ilockup) return artists;
+    using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
+    void* subLinks = nullptr;
+    if (SUCCEEDED(GetVtableMethod<GetObjFn>(ilockup, 10)(ilockup, &subLinks)) && subLinks) {
+        if (outSubLinksIdentity) {
+            void* obsVec = nullptr;
+            if (SUCCEEDED(reinterpret_cast<IUnknown*>(subLinks)->QueryInterface(IID_IObservableVector_Link, &obsVec)) && obsVec) {
+                *outSubLinksIdentity = GetComIdentity(obsVec);
+                reinterpret_cast<IUnknown*>(obsVec)->Release();
+            }
+        }
+        ReadAllLinkTitlesFromCollection(subLinks, 0, artists);
+        reinterpret_cast<IUnknown*>(subLinks)->Release();
+    }
+    reinterpret_cast<IUnknown*>(ilockup)->Release();
+    return artists;
+}
+
+std::wstring JoinArtistList(const std::vector<std::wstring>& artists) {
+    std::wstring joined;
+    for (size_t i = 0; i < artists.size(); ++i) {
+        if (i > 0) joined += L" & ";
+        joined += artists[i];
+    }
+    return joined;
+}
+
+// ============================================================================
+// Object Discovery (recursively unwraps IAttributedLinkList & Containers)
+// ============================================================================
+
+void DiscoverObjectGetters(void* obj, int depth);
+
+std::atomic<bool> g_linkHookFound{false};
+std::atomic<bool> g_linkProbeLogged{false};
+
+void DiscoverLinkCollection(void* maybeListOrVec, int depth) {
+    if (!maybeListOrVec || depth > 4) return;
+
+    void* ilink = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_ILink, &ilink)) && ilink) {
+        g_linkHookFound.store(true);
+        QueueHook(GetVtableMethod<void*>(ilink, 8), L"Link::Title", HookKind::Getter, GetterRole::LinkTitle);
+        reinterpret_cast<IUnknown*>(ilink)->Release();
+        return;
+    }
+
+    // Hook IObservableVector<Link>::VectorChanged for live artist-column refresh
+    void* obsVec = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_IObservableVector_Link, &obsVec)) && obsVec) {
+        QueueHook(GetVtableMethod<void*>(obsVec, 6), L"IObservableVector<Link>::add_VectorChanged", HookKind::AddVecChanged);
+        QueueHook(GetVtableMethod<void*>(obsVec, 7), L"IObservableVector<Link>::remove_VectorChanged", HookKind::RemoveVecChanged);
+        reinterpret_cast<IUnknown*>(obsVec)->Release();
+    }
+
+    void* attrList = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_IAttributedLinkList, &attrList)) && attrList) {
+        using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
+        void* linksVec = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(attrList, 6)(attrList, &linksVec)) && linksVec) {
+            DiscoverLinkCollection(linksVec, depth + 1);
+            reinterpret_cast<IUnknown*>(linksVec)->Release();
+        }
+        reinterpret_cast<IUnknown*>(attrList)->Release();
+        return;
+    }
+
+    void* vec = nullptr;
+    bool ownedVec = false;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_IVector_Link, &vec)) && vec) {
+        ownedVec = true;
+    } else if (SUCCEEDED(reinterpret_cast<IUnknown*>(maybeListOrVec)->QueryInterface(IID_IVectorView_Link, &vec)) && vec) {
+        ownedVec = true;
+    } else {
+        vec = maybeListOrVec;
+    }
+
+    using GetSizeFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint32_t*);
+    using GetAtFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint32_t, void**);
+    uint32_t count = 0;
+    HRESULT hrSize = GetVtableMethod<GetSizeFn>(vec, 7)(vec, &count);
+    if (SUCCEEDED(hrSize) && count > 0) {
+        uint32_t limit = count > 4 ? 4 : count;
+        for (uint32_t i = 0; i < limit; ++i) {
+            void* elem = nullptr;
+            if (SUCCEEDED(GetVtableMethod<GetAtFn>(vec, 6)(vec, i, &elem)) && elem) {
+                DiscoverLinkCollection(elem, depth + 1);
+                reinterpret_cast<IUnknown*>(elem)->Release();
+            }
+        }
+    } else if (!g_linkProbeLogged.exchange(true)) {
+        LogDebug(L"[UI][LinkProbe] collection class=" + GetRuntimeClassName(maybeListOrVec) +
+                 L" ownedVec=" + std::to_wstring(ownedVec ? 1 : 0) +
+                 L" count=" + std::to_wstring(count));
+    }
+    if (ownedVec) reinterpret_cast<IUnknown*>(vec)->Release();
+}
+
+void DiscoverLockupLinks(void* obj) {
+    if (!obj) return;
+    using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
+
+    void* ilockup = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_ILockup, &ilockup)) && ilockup) {
+        void* subLinks = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(ilockup, 10)(ilockup, &subLinks)) && subLinks) {
+            DiscoverLinkCollection(subLinks, 0);
+            reinterpret_cast<IUnknown*>(subLinks)->Release();
+        }
+        reinterpret_cast<IUnknown*>(ilockup)->Release();
+    }
+
+    void* itrack = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_ITrackLockup, &itrack)) && itrack) {
+        void* tertLinks = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(itrack, 17)(itrack, &tertLinks)) && tertLinks) {
+            DiscoverLinkCollection(tertLinks, 0);
+            reinterpret_cast<IUnknown*>(tertLinks)->Release();
+        }
+        reinterpret_cast<IUnknown*>(itrack)->Release();
+    }
+
+    void* iplTrack = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IPlaylistTrackLockup, &iplTrack)) && iplTrack) {
+        void* tertLinks = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(iplTrack, 12)(iplTrack, &tertLinks)) && tertLinks) {
+            DiscoverLinkCollection(tertLinks, 0);
+            reinterpret_cast<IUnknown*>(tertLinks)->Release();
+        }
+        reinterpret_cast<IUnknown*>(iplTrack)->Release();
+    }
+}
+
+void DiscoverObjectGetters(void* obj, int depth) {
+    if (!obj || depth > 3) return;
+
+    std::wstring cls = GetRuntimeClassName(obj);
+    if (cls.rfind(L"AMP.Services.", 0) != 0) return;
+    std::wstring shortCls = ShortAmpClassName(cls);
+
+    // Unwrap AttributedLinkList directly if encountered
+    void* attrList = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IAttributedLinkList, &attrList)) && attrList) {
+        DiscoverLinkCollection(obj, depth + 1);
+        reinterpret_cast<IUnknown*>(attrList)->Release();
+        return;
+    }
+
+    bool skipTitleHook =
+        shortCls.find(L"Footer") != std::wstring::npos ||
+        shortCls.find(L"Button") != std::wstring::npos ||
+        shortCls.find(L"MenuItem") != std::wstring::npos ||
+        shortCls.find(L"Sidebar") != std::wstring::npos ||
+        shortCls.find(L"EmptyState") != std::wstring::npos ||
+        shortCls.find(L"ContainerDetailHeaderLockup") != std::wstring::npos;
+
+    if (!skipTitleHook) {
+        void* ititled = nullptr;
+        if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_ITitledComponent, &ititled)) && ititled) {
+            QueueHook(GetVtableMethod<void*>(ititled, 6), shortCls + L"::Title", HookKind::Getter, GetterRole::GenericTitle);
+            reinterpret_cast<IUnknown*>(ititled)->Release();
+        }
+        void* iartistHdr = nullptr;
+        if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IArtistDetailHeader, &iartistHdr)) && iartistHdr) {
+            QueueHook(GetVtableMethod<void*>(iartistHdr, 6), shortCls + L"::ArtistHeaderTitle", HookKind::Getter, GetterRole::ArtistHeaderTitle);
+            reinterpret_cast<IUnknown*>(iartistHdr)->Release();
+        }
+        void* ilink = nullptr;
+        if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_ILink, &ilink)) && ilink) {
+            QueueHook(GetVtableMethod<void*>(ilink, 8), shortCls + L"::LinkTitle", HookKind::Getter, GetterRole::LinkTitle);
+            reinterpret_cast<IUnknown*>(ilink)->Release();
+        }
+        // Hook INotifyPropertyChanged on media Lockups for live async refresh
+        if (shortCls.find(L"TrackLockup") != std::wstring::npos ||
+            shortCls.find(L"AlbumDetailHeaderLockup") != std::wstring::npos ||
+            shortCls.find(L"SquareLockup") != std::wstring::npos) {
+            void* inpc = nullptr;
+            if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_INotifyPropertyChanged, &inpc)) && inpc) {
+                QueueHook(GetVtableMethod<void*>(inpc, 6), shortCls + L"::add_PropChanged", HookKind::AddPropChanged);
+                QueueHook(GetVtableMethod<void*>(inpc, 7), shortCls + L"::remove_PropChanged", HookKind::RemovePropChanged);
+                reinterpret_cast<IUnknown*>(inpc)->Release();
+            }
+        }
+    }
+
+    using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
+
+    void* ilockup = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_ILockup, &ilockup)) && ilockup) {
+        void* subLinks = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(ilockup, 10)(ilockup, &subLinks)) && subLinks) {
+            DiscoverLinkCollection(subLinks, depth + 1);
+            reinterpret_cast<IUnknown*>(subLinks)->Release();
+        }
+        reinterpret_cast<IUnknown*>(ilockup)->Release();
+    }
+
+    void* itrack = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_ITrackLockup, &itrack)) && itrack) {
+        void* tertLinks = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(itrack, 17)(itrack, &tertLinks)) && tertLinks) {
+            DiscoverLinkCollection(tertLinks, depth + 1);
+            reinterpret_cast<IUnknown*>(tertLinks)->Release();
+        }
+        reinterpret_cast<IUnknown*>(itrack)->Release();
+    }
+
+    void* iplTrack = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IPlaylistTrackLockup, &iplTrack)) && iplTrack) {
+        void* tertLinks = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(iplTrack, 12)(iplTrack, &tertLinks)) && tertLinks) {
+            DiscoverLinkCollection(tertLinks, depth + 1);
+            reinterpret_cast<IUnknown*>(tertLinks)->Release();
+        }
+        reinterpret_cast<IUnknown*>(iplTrack)->Release();
+    }
+
+    void* icontainer = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IComponentModelContainer, &icontainer)) && icontainer) {
+        void* itemsVec = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(icontainer, 6)(icontainer, &itemsVec)) && itemsVec) {
+            using GetSizeFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint32_t*);
+            using GetAtFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint32_t, void**);
+            uint32_t count = 0;
+            if (SUCCEEDED(GetVtableMethod<GetSizeFn>(itemsVec, 7)(itemsVec, &count)) && count > 0) {
+                uint32_t limit = count > 4 ? 4 : count;
+                for (uint32_t i = 0; i < limit; ++i) {
+                    void* itemObj = nullptr;
+                    if (SUCCEEDED(GetVtableMethod<GetAtFn>(itemsVec, 6)(itemsVec, i, &itemObj)) && itemObj) {
+                        DiscoverObjectGetters(itemObj, depth + 1);
+                        reinterpret_cast<IUnknown*>(itemObj)->Release();
+                    }
+                }
+            }
+            reinterpret_cast<IUnknown*>(itemsVec)->Release();
+        }
+        reinterpret_cast<IUnknown*>(icontainer)->Release();
+    }
+
+    void* icontentVm = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(obj)->QueryInterface(IID_IContentPageViewModel, &icontentVm)) && icontentVm) {
+        void* pageObj = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(icontentVm, 18)(icontentVm, &pageObj)) && pageObj) {
+            void* ipage = nullptr;
+            if (SUCCEEDED(reinterpret_cast<IUnknown*>(pageObj)->QueryInterface(IID_IPage, &ipage)) && ipage) {
+                void* hdr = nullptr;
+                if (SUCCEEDED(GetVtableMethod<GetObjFn>(ipage, 10)(ipage, &hdr)) && hdr) {
+                    DiscoverObjectGetters(hdr, depth + 1);
+                    reinterpret_cast<IUnknown*>(hdr)->Release();
+                }
+                void* secVec = nullptr;
+                if (SUCCEEDED(GetVtableMethod<GetObjFn>(ipage, 15)(ipage, &secVec)) && secVec) {
+                    using GetSizeFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint32_t*);
+                    using GetAtFn = HRESULT(STDMETHODCALLTYPE*)(void*, uint32_t, void**);
+                    uint32_t count = 0;
+                    if (SUCCEEDED(GetVtableMethod<GetSizeFn>(secVec, 7)(secVec, &count)) && count > 0) {
+                        uint32_t limit = count > 8 ? 8 : count;
+                        for (uint32_t i = 0; i < limit; ++i) {
+                            void* secObj = nullptr;
+                            if (SUCCEEDED(GetVtableMethod<GetAtFn>(secVec, 6)(secVec, i, &secObj)) && secObj) {
+                                DiscoverObjectGetters(secObj, depth + 1);
+                                reinterpret_cast<IUnknown*>(secObj)->Release();
+                            }
+                        }
+                    }
+                    reinterpret_cast<IUnknown*>(secVec)->Release();
+                }
+                reinterpret_cast<IUnknown*>(ipage)->Release();
+            }
+            reinterpret_cast<IUnknown*>(pageObj)->Release();
+        }
+        reinterpret_cast<IUnknown*>(icontentVm)->Release();
+    }
+}
+
+void BootstrapMainWindowOnUiThread() {
+    if (g_uiBootstrapped.exchange(true)) return;
+
+    g_uiBridgeHwnd = CreateWindowExW(
+        0, L"STATIC", L"TitleScopeUiBridge", 0, 0, 0, 0, 0,
+        HWND_MESSAGE, nullptr, nullptr, nullptr);
+    if (g_uiBridgeHwnd) {
+        SetWindowLongPtrW(g_uiBridgeHwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(UiBridgeWndProc));
+    }
+
+    ScopedHString pceaClass(L"Microsoft.UI.Xaml.Data.PropertyChangedEventArgs");
+    g_winrt.RoGetActivationFactory(pceaClass.Get(), IID_IPropertyChangedEventArgsFactory, &g_pceaFactory);
+
+    HMODULE utils = GetModuleHandleW(L"AMP.Utils.dll");
+    if (!utils) return;
+    constexpr char exportName[] =
+        "?GetAppProperty@SharedUtils@@YA?AUIInspectable@Foundation@Windows@winrt@@AEBUhstring@5@@Z";
+    using GetAppPropertyAbiFn = void**(__cdecl*)(void** outInspectable, const HSTRING* propName);
+    auto fn = reinterpret_cast<GetAppPropertyAbiFn>(GetProcAddress(utils, exportName));
+    if (!fn) return;
+
+    ScopedHString propMainWindow(L"MainWindow");
+    HSTRING hName = propMainWindow.Get();
+    void* winObj = nullptr;
+    fn(&winObj, &hName);
+    if (!winObj) return;
+
+    void* iwin = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(winObj)->QueryInterface(IID_IWindow, &iwin)) && iwin) {
+        using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
+        void* contentObj = nullptr;
+        if (SUCCEEDED(GetVtableMethod<GetObjFn>(iwin, 8)(iwin, &contentObj)) && contentObj) {
+            void* ife = nullptr;
+            if (SUCCEEDED(reinterpret_cast<IUnknown*>(contentObj)->QueryInterface(IID_IFrameworkElement, &ife)) && ife) {
+                QueueHook(GetVtableMethod<void*>(ife, 37), L"IFrameworkElement::put_DataContext", HookKind::PutDataContext);
+                void* dcObj = nullptr;
+                if (SUCCEEDED(GetVtableMethod<GetObjFn>(ife, 36)(ife, &dcObj)) && dcObj) {
+                    DiscoverObjectGetters(dcObj, 0);
+                    reinterpret_cast<IUnknown*>(dcObj)->Release();
+                }
+                reinterpret_cast<IUnknown*>(ife)->Release();
+            }
+            reinterpret_cast<IUnknown*>(contentObj)->Release();
+        }
+        reinterpret_cast<IUnknown*>(iwin)->Release();
+    }
+    reinterpret_cast<IUnknown*>(winObj)->Release();
+    LogDebug(L"[UI] 已完成 MainWindow 与消息桥初始化");
+}
+
+// ============================================================================
+// Hook Implementations: put_DataContext, INPC (8 slots), Getters (48 slots)
+// ============================================================================
+
+using PutDataContextFn = HRESULT(STDMETHODCALLTYPE*)(void* pThis, void* value);
+PutDataContextFn Orig_PutDataContext = nullptr;
+
+HRESULT STDMETHODCALLTYPE Hook_PutDataContext(void* pThis, void* value) {
+    if (value && !t_inUiHook && !g_unloading.load()) {
+        t_inUiHook = true;
+        DiscoverObjectGetters(value, 0);
+        t_inUiHook = false;
+    }
+    return Orig_PutDataContext(pThis, value);
+}
+
+using AddPropChangedFn = HRESULT(STDMETHODCALLTYPE*)(void* pThis, void* handler, int64_t* token);
+using RemovePropChangedFn = HRESULT(STDMETHODCALLTYPE*)(void* pThis, int64_t token);
+
+constexpr int kMaxInpcHooks = 12;
+AddPropChangedFn g_addInpcOrig[kMaxInpcHooks] = {};
+RemovePropChangedFn g_remInpcOrig[kMaxInpcHooks] = {};
+std::atomic<int> g_addInpcCount{0};
+std::atomic<int> g_remInpcCount{0};
+
+HRESULT HandleAddPropChanged(int idx, void* pThis, void* handler, int64_t* token) {
+    HRESULT hr = g_addInpcOrig[idx](pThis, handler, token);
+    if (SUCCEEDED(hr) && handler && token && !g_unloading.load()) {
+        void* identity = GetComIdentity(pThis);
+        reinterpret_cast<IUnknown*>(handler)->AddRef();
+        std::lock_guard<std::mutex> lock(g_inpcMutex);
+        g_inpcSubs[identity].push_back({*token, handler});
+    }
+    return hr;
+}
+
+HRESULT HandleRemovePropChanged(int idx, void* pThis, int64_t token) {
+    void* toRelease = nullptr;
+    {
+        void* identity = GetComIdentity(pThis);
+        std::lock_guard<std::mutex> lock(g_inpcMutex);
+        auto it = g_inpcSubs.find(identity);
+        if (it != g_inpcSubs.end()) {
+            auto& vec = it->second;
+            for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
+                if (vit->token == token) {
+                    toRelease = vit->handler;
+                    vec.erase(vit);
+                    break;
+                }
+            }
+            if (vec.empty()) g_inpcSubs.erase(it);
+        }
+    }
+    if (toRelease) reinterpret_cast<IUnknown*>(toRelease)->Release();
+    return g_remInpcOrig[idx](pThis, token);
+}
+
+template <int N> HRESULT STDMETHODCALLTYPE AddInpcThunk(void* p, void* h, int64_t* t) { return HandleAddPropChanged(N, p, h, t); }
+template <int N> HRESULT STDMETHODCALLTYPE RemInpcThunk(void* p, int64_t t) { return HandleRemovePropChanged(N, p, t); }
+
+static const AddPropChangedFn kAddInpcThunks[kMaxInpcHooks] = {
+    &AddInpcThunk<0>, &AddInpcThunk<1>, &AddInpcThunk<2>, &AddInpcThunk<3>,
+    &AddInpcThunk<4>, &AddInpcThunk<5>, &AddInpcThunk<6>, &AddInpcThunk<7>,
+    &AddInpcThunk<8>, &AddInpcThunk<9>, &AddInpcThunk<10>, &AddInpcThunk<11>,
+};
+static const RemovePropChangedFn kRemInpcThunks[kMaxInpcHooks] = {
+    &RemInpcThunk<0>, &RemInpcThunk<1>, &RemInpcThunk<2>, &RemInpcThunk<3>,
+    &RemInpcThunk<4>, &RemInpcThunk<5>, &RemInpcThunk<6>, &RemInpcThunk<7>,
+    &RemInpcThunk<8>, &RemInpcThunk<9>, &RemInpcThunk<10>, &RemInpcThunk<11>,
+};
+
+constexpr int kMaxVecHooks = 4;
+AddPropChangedFn g_addVecOrig[kMaxVecHooks] = {};
+RemovePropChangedFn g_remVecOrig[kMaxVecHooks] = {};
+std::atomic<int> g_addVecCount{0};
+std::atomic<int> g_remVecCount{0};
+
+HRESULT HandleAddVecChanged(int idx, void* pThis, void* handler, int64_t* token) {
+    HRESULT hr = g_addVecOrig[idx](pThis, handler, token);
+    if (SUCCEEDED(hr) && handler && token && !g_unloading.load()) {
+        void* identity = GetComIdentity(pThis);
+        reinterpret_cast<IUnknown*>(handler)->AddRef();
+        std::lock_guard<std::mutex> lock(g_vecMutex);
+        g_vecSubs[identity].push_back({*token, handler});
+    }
+    return hr;
+}
+
+HRESULT HandleRemoveVecChanged(int idx, void* pThis, int64_t token) {
+    void* toRelease = nullptr;
+    {
+        void* identity = GetComIdentity(pThis);
+        std::lock_guard<std::mutex> lock(g_vecMutex);
+        auto it = g_vecSubs.find(identity);
+        if (it != g_vecSubs.end()) {
+            auto& vec = it->second;
+            for (auto vit = vec.begin(); vit != vec.end(); ++vit) {
+                if (vit->token == token) {
+                    toRelease = vit->handler;
+                    vec.erase(vit);
+                    break;
+                }
+            }
+            if (vec.empty()) g_vecSubs.erase(it);
+        }
+    }
+    if (toRelease) reinterpret_cast<IUnknown*>(toRelease)->Release();
+    return g_remVecOrig[idx](pThis, token);
+}
+
+template <int N> HRESULT STDMETHODCALLTYPE AddVecThunk(void* p, void* h, int64_t* t) { return HandleAddVecChanged(N, p, h, t); }
+template <int N> HRESULT STDMETHODCALLTYPE RemVecThunk(void* p, int64_t t) { return HandleRemoveVecChanged(N, p, t); }
+
+static const AddPropChangedFn kAddVecThunks[kMaxVecHooks] = {
+    &AddVecThunk<0>, &AddVecThunk<1>, &AddVecThunk<2>, &AddVecThunk<3>,
+};
+static const RemovePropChangedFn kRemVecThunks[kMaxVecHooks] = {
+    &RemVecThunk<0>, &RemVecThunk<1>, &RemVecThunk<2>, &RemVecThunk<3>,
+};
+
+using GetHStringFn = HRESULT(STDMETHODCALLTYPE*)(void* pThis, HSTRING* value);
+constexpr int kMaxDynHooks = 48;
+GetHStringFn g_dynOrig[kMaxDynHooks] = {};
+GetterRole g_dynRole[kMaxDynHooks] = {};
+std::atomic<int> g_dynCount{0};
+
+bool ReplaceHString(HSTRING* outVal, const std::wstring& newText) {
+    if (!outVal || newText.empty() || !g_winrt.WindowsCreateString) return false;
+    HSTRING newH = nullptr;
+    if (SUCCEEDED(g_winrt.WindowsCreateString(newText.c_str(), static_cast<UINT32>(newText.size()), &newH)) && newH) {
+        if (*outVal && g_winrt.WindowsDeleteString) g_winrt.WindowsDeleteString(*outVal);
+        *outVal = newH;
+        return true;
+    }
+    return false;
+}
+
+std::wstring FormatSubtitle(const std::wstring& origSubtitle, const std::wstring& newArtist, const std::wstring& newAlbum) {
+    size_t dashPos = origSubtitle.find(L" \x2014 ");
+    if (dashPos != std::wstring::npos) {
+        std::wstring origArt = origSubtitle.substr(0, dashPos);
+        std::wstring origAlb = origSubtitle.substr(dashPos + 3);
+        std::wstring art = newArtist.empty() ? origArt : newArtist;
+        std::wstring alb = newAlbum.empty() ? origAlb : newAlbum;
+        return art + L" \x2014 " + alb;
+    }
+    return newArtist.empty() ? origSubtitle : newArtist;
+}
+
+HRESULT HandleGetterHook(int slotIdx, void* pThis, HSTRING* outVal) {
+    GetHStringFn origFn = g_dynOrig[slotIdx];
+    if (!origFn) return E_FAIL;
+    HRESULT hr = origFn(pThis, outVal);
+    if (FAILED(hr) || !outVal || !*outVal || t_inUiHook || g_unloading.load()) {
+        return hr;
+    }
+
+    ScopeConfig cfg;
+    {
+        std::lock_guard<std::mutex> lock(g_configMutex);
+        cfg = g_config;
+    }
+    if (!cfg.enableInAppUiRewrite) return hr;
+
+    t_inUiHook = true;
+
+    if (!g_uiBootstrapped.load()) {
+        BootstrapMainWindowOnUiThread();
+    }
+
+    std::wstring cls = GetRuntimeClassName(pThis);
+    std::wstring shortCls = ShortAmpClassName(cls);
+    std::wstring origText = HStringToWide(*outVal);
+
+    if (!origText.empty() && origText != L"正在连接…" && origText != L"Connecting…") {
+        GetterRole role = g_dynRole[slotIdx];
+
+        if (shortCls == L"NowPlayingItem") {
+            DescriptorInfo desc = ReadDescriptor(pThis);
+            std::wstring rawTitle, rawArtist, rawAlbum;
+            ReadNowPlayingRawFields(pThis, rawTitle, rawArtist, rawAlbum);
+
+            ResolvedAlias cached;
+            bool hit = false;
+            std::wstring idKey = IsAllDigitsAscii(desc.adamId) ? (L"id:" + Utf8ToWide(desc.adamId)) : L"";
+            if (!idKey.empty() && g_cache.TryGet(idKey, cached)) {
+                hit = true;
+            } else if (!rawTitle.empty() && g_cache.TryGetByTitleArtist(rawTitle, rawArtist, cached)) {
+                hit = true;
+            }
+
+            if (hit && cfg.IsAliasAllowed(cached.language, cached.title, cached.artist)) {
+                if (role == GetterRole::NowPlayingTitle || role == GetterRole::GenericTitle) {
+                    if (!cached.title.empty() && cached.title != origText) ReplaceHString(outVal, cached.title);
+                } else if (role == GetterRole::NowPlayingArtist) {
+                    if (!cached.artist.empty() && cached.artist != origText) ReplaceHString(outVal, cached.artist);
+                } else if (role == GetterRole::NowPlayingAlbum) {
+                    if (!cached.album.empty() && cached.album != origText) ReplaceHString(outVal, cached.album);
+                } else if (role == GetterRole::NowPlayingSubtitle) {
+                    std::wstring sub = FormatSubtitle(origText, cached.artist, cached.album);
+                    if (sub != origText) ReplaceHString(outVal, sub);
+                }
+                {
+                    std::lock_guard<std::mutex> lock(g_stateMutex);
+                    if (!cached.title.empty()) g_lastAppliedTitle = cached.title;
+                    if (!cached.artist.empty()) g_lastAppliedArtist = cached.artist;
+                }
+            } else if (!rawTitle.empty()) {
+                UiResolveJob job;
+                if (IsAllDigitsAscii(desc.adamId)) {
+                    job.kind = UiJobKind::SongByAdamId;
+                    job.cacheKey = idKey;
+                    job.adamId = desc.adamId;
+                } else {
+                    job.kind = UiJobKind::SongByText;
+                    job.cacheKey = ToLowerW(TrimW(rawTitle)) + L"|" + ToLowerW(TrimW(rawArtist)) + L"|" + ToLowerW(TrimW(rawAlbum));
+                }
+                job.rawTitle = rawTitle;
+                job.rawArtist = rawArtist;
+                job.rawAlbum = rawAlbum;
+                job.notifyIdentity = GetComIdentity(pThis);
+                job.notifyProps = {L"Title", L"Subtitle", L"Name", L"Artist", L"Album"};
+                EnqueueResolveJob(std::move(job), /*highPriority=*/true);
+            }
+        } else if (shortCls == L"Link" || shortCls == L"LinkComponentModel" ||
+                   shortCls == L"ArtistDetailHeader" || shortCls == L"ArtistDetailHeaderLockup" ||
+                   shortCls == L"CircleLockup") {
+            std::wstring resolved;
+            std::string lang;
+            if (g_cache.TryGetArtistAlias(origText, resolved, lang) && cfg.IsLanguageAllowed(lang)) {
+                if (resolved != origText) ReplaceHString(outVal, resolved);
+            } else if ((shortCls == L"Link" || shortCls == L"LinkComponentModel") &&
+                       g_cache.TryGetAlbumAlias(origText, resolved, lang) && cfg.IsLanguageAllowed(lang)) {
+                if (resolved != origText) ReplaceHString(outVal, resolved);
+            }
+        } else if (shortCls == L"AlbumTrackLockup" || shortCls == L"PlaylistTrackLockup" || shortCls == L"TrackLockup") {
+            if (!g_linkHookFound.load()) {
+                DiscoverLockupLinks(pThis);
+            }
+            DescriptorInfo desc = ReadDescriptor(pThis);
+            ResolvedAlias cached;
+            bool hit = false;
+            std::wstring idKey = IsAllDigitsAscii(desc.adamId) ? (L"id:" + Utf8ToWide(desc.adamId)) : L"";
+            void* subLinksId = nullptr;
+            std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &subLinksId);
+            std::wstring rawArtist = JoinArtistList(rawArtists);
+
+            if (!idKey.empty() && g_cache.TryGet(idKey, cached)) {
+                hit = true;
+            } else if (g_cache.TryGetByTitleArtist(origText, rawArtist, cached)) {
+                hit = true;
+            } else if (rawArtists.size() > 1 && g_cache.TryGetByTitleArtist(origText, rawArtists[0], cached)) {
+                hit = true;
+            }
+
+            if (hit && cfg.IsAliasAllowed(cached.language, cached.title, cached.artist)) {
+                if (!cached.title.empty() && cached.title != origText) {
+                    ReplaceHString(outVal, cached.title);
+                }
+                // Teach artist_aliases even on a cache hit so playlist artist links get corrected immediately
+                if (!rawArtists.empty() && !cached.artist.empty()) {
+                    if (g_cache.RememberArtistAliasesFromList(rawArtists, cached.artist, cached.language) && subLinksId) {
+                        PostVectorChanged(subLinksId);
+                    }
+                }
+            } else {
+                UiResolveJob job;
+                if (IsAllDigitsAscii(desc.adamId)) {
+                    job.kind = UiJobKind::SongByAdamId;
+                    job.cacheKey = idKey;
+                    job.adamId = desc.adamId;
+                } else {
+                    job.kind = UiJobKind::SongByText;
+                    job.cacheKey = ToLowerW(TrimW(origText)) + L"|" + ToLowerW(TrimW(rawArtist)) + L"|";
+                }
+                job.rawTitle = origText;
+                job.rawArtist = rawArtist;
+                job.rawArtists = std::move(rawArtists);
+                job.notifyIdentity = GetComIdentity(pThis);
+                job.notifySubLinksIdentity = subLinksId;
+                job.notifyProps = {L"Title", L"SubtitleLinks", L"TertiaryLinks", L""};
+                EnqueueResolveJob(std::move(job), /*highPriority=*/false);
+            }
+        } else if (shortCls == L"AlbumDetailHeaderLockup" || shortCls == L"SquareLockup" ||
+                   shortCls == L"TallArtworkPosterLockup" || shortCls == L"SquareArtworkPosterLockup" ||
+                   shortCls == L"HorizontalLockup" || shortCls == L"TopSearchLockup" ||
+                   shortCls == L"ArtistFeaturedContent") {
+            if (!g_linkHookFound.load()) {
+                DiscoverLockupLinks(pThis);
+            }
+            bool isAlbumOnlyCard = (shortCls == L"AlbumDetailHeaderLockup" || shortCls == L"SquareLockup" ||
+                                    shortCls == L"TallArtworkPosterLockup" || shortCls == L"SquareArtworkPosterLockup");
+            DescriptorInfo desc = ReadDescriptor(pThis);
+            if (desc.isArtist) {
+                std::wstring resolved;
+                std::string lang;
+                if (g_cache.TryGetArtistAlias(origText, resolved, lang) && cfg.IsLanguageAllowed(lang)) {
+                    if (resolved != origText) ReplaceHString(outVal, resolved);
+                }
+            } else if ((desc.isAlbum || isAlbumOnlyCard) && IsAllDigitsAscii(desc.adamId)) {
+                std::wstring albKey = L"album:" + Utf8ToWide(desc.adamId);
+                ResolvedAlias cached;
+                void* subLinksId = nullptr;
+                if (g_cache.TryGet(albKey, cached) && cfg.IsAliasAllowed(cached.language, cached.title, cached.artist)) {
+                    if (!cached.title.empty() && cached.title != origText) {
+                        ReplaceHString(outVal, cached.title);
+                    }
+                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &subLinksId);
+                    if (!rawArtists.empty() && !cached.artist.empty()) {
+                        if (g_cache.RememberArtistAliasesFromList(rawArtists, cached.artist, cached.language) && subLinksId) {
+                            PostVectorChanged(subLinksId);
+                        }
+                    }
+                } else {
+                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &subLinksId);
+                    UiResolveJob job;
+                    job.kind = UiJobKind::AlbumByAdamId;
+                    job.cacheKey = albKey;
+                    job.adamId = desc.adamId;
+                    job.rawTitle = origText;
+                    job.rawArtist = JoinArtistList(rawArtists);
+                    job.rawArtists = std::move(rawArtists);
+                    job.notifyIdentity = GetComIdentity(pThis);
+                    job.notifySubLinksIdentity = subLinksId;
+                    job.notifyProps = {L"Title", L"SubtitleLinks", L""};
+                    EnqueueResolveJob(std::move(job), /*highPriority=*/false);
+                }
+            } else if (!isAlbumOnlyCard && IsAllDigitsAscii(desc.adamId)) {
+                std::wstring idKey = L"id:" + Utf8ToWide(desc.adamId);
+                ResolvedAlias cached;
+                void* subLinksId = nullptr;
+                if (g_cache.TryGet(idKey, cached) && cfg.IsAliasAllowed(cached.language, cached.title, cached.artist)) {
+                    if (!cached.title.empty() && cached.title != origText) {
+                        ReplaceHString(outVal, cached.title);
+                    }
+                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &subLinksId);
+                    if (!rawArtists.empty() && !cached.artist.empty()) {
+                        if (g_cache.RememberArtistAliasesFromList(rawArtists, cached.artist, cached.language) && subLinksId) {
+                            PostVectorChanged(subLinksId);
+                        }
+                    }
+                } else {
+                    std::vector<std::wstring> rawArtists = ReadLockupAllArtists(pThis, &subLinksId);
+                    UiResolveJob job;
+                    job.kind = UiJobKind::SongByAdamId;
+                    job.cacheKey = idKey;
+                    job.adamId = desc.adamId;
+                    job.rawTitle = origText;
+                    job.rawArtist = JoinArtistList(rawArtists);
+                    job.rawArtists = std::move(rawArtists);
+                    job.notifyIdentity = GetComIdentity(pThis);
+                    job.notifySubLinksIdentity = subLinksId;
+                    job.notifyProps = {L"Title", L"SubtitleLinks", L""};
+                    EnqueueResolveJob(std::move(job), /*highPriority=*/false);
+                }
+            }
+        }
+    }
+
+    t_inUiHook = false;
+    return hr;
+}
+
+template <int N>
+HRESULT STDMETHODCALLTYPE DynGetterThunk(void* pThis, HSTRING* outVal) {
+    return HandleGetterHook(N, pThis, outVal);
+}
+
+using DynThunkPtr = HRESULT(STDMETHODCALLTYPE*)(void*, HSTRING*);
+static const DynThunkPtr kDynThunks[kMaxDynHooks] = {
+    &DynGetterThunk<0>,  &DynGetterThunk<1>,  &DynGetterThunk<2>,  &DynGetterThunk<3>,
+    &DynGetterThunk<4>,  &DynGetterThunk<5>,  &DynGetterThunk<6>,  &DynGetterThunk<7>,
+    &DynGetterThunk<8>,  &DynGetterThunk<9>,  &DynGetterThunk<10>, &DynGetterThunk<11>,
+    &DynGetterThunk<12>, &DynGetterThunk<13>, &DynGetterThunk<14>, &DynGetterThunk<15>,
+    &DynGetterThunk<16>, &DynGetterThunk<17>, &DynGetterThunk<18>, &DynGetterThunk<19>,
+    &DynGetterThunk<20>, &DynGetterThunk<21>, &DynGetterThunk<22>, &DynGetterThunk<23>,
+    &DynGetterThunk<24>, &DynGetterThunk<25>, &DynGetterThunk<26>, &DynGetterThunk<27>,
+    &DynGetterThunk<28>, &DynGetterThunk<29>, &DynGetterThunk<30>, &DynGetterThunk<31>,
+    &DynGetterThunk<32>, &DynGetterThunk<33>, &DynGetterThunk<34>, &DynGetterThunk<35>,
+    &DynGetterThunk<36>, &DynGetterThunk<37>, &DynGetterThunk<38>, &DynGetterThunk<39>,
+    &DynGetterThunk<40>, &DynGetterThunk<41>, &DynGetterThunk<42>, &DynGetterThunk<43>,
+    &DynGetterThunk<44>, &DynGetterThunk<45>, &DynGetterThunk<46>, &DynGetterThunk<47>,
+};
+
+void FlushPendingHooks() {
+    std::vector<PendingHook> batch;
+    {
+        std::lock_guard<std::mutex> lock(g_pendingMutex);
+        if (g_pendingHooks.empty()) return;
+        batch.swap(g_pendingHooks);
+    }
+
+    int applied = 0;
+    for (const auto& item : batch) {
+        if (item.kind == HookKind::PutDataContext) {
+            if (Wh_SetFunctionHook(item.targetFn, reinterpret_cast<void*>(Hook_PutDataContext),
+                                   reinterpret_cast<void**>(&Orig_PutDataContext))) {
+                ++applied;
+                LogDebug(L"[UI][Hook+] IFrameworkElement::put_DataContext");
+            }
+            continue;
+        }
+        if (item.kind == HookKind::AddPropChanged) {
+            int idx = g_addInpcCount.load();
+            if (idx < kMaxInpcHooks &&
+                Wh_SetFunctionHook(item.targetFn, reinterpret_cast<void*>(kAddInpcThunks[idx]),
+                                   reinterpret_cast<void**>(&g_addInpcOrig[idx]))) {
+                g_addInpcCount.store(idx + 1);
+                ++applied;
+                LogDebug(L"[UI][Hook+] " + item.tag);
+            }
+            continue;
+        }
+        if (item.kind == HookKind::RemovePropChanged) {
+            int idx = g_remInpcCount.load();
+            if (idx < kMaxInpcHooks &&
+                Wh_SetFunctionHook(item.targetFn, reinterpret_cast<void*>(kRemInpcThunks[idx]),
+                                   reinterpret_cast<void**>(&g_remInpcOrig[idx]))) {
+                g_remInpcCount.store(idx + 1);
+                ++applied;
+                LogDebug(L"[UI][Hook+] " + item.tag);
+            }
+            continue;
+        }
+        if (item.kind == HookKind::AddVecChanged) {
+            int idx = g_addVecCount.load();
+            if (idx < kMaxVecHooks &&
+                Wh_SetFunctionHook(item.targetFn, reinterpret_cast<void*>(kAddVecThunks[idx]),
+                                   reinterpret_cast<void**>(&g_addVecOrig[idx]))) {
+                g_addVecCount.store(idx + 1);
+                ++applied;
+                LogDebug(L"[UI][Hook+] " + item.tag);
+            }
+            continue;
+        }
+        if (item.kind == HookKind::RemoveVecChanged) {
+            int idx = g_remVecCount.load();
+            if (idx < kMaxVecHooks &&
+                Wh_SetFunctionHook(item.targetFn, reinterpret_cast<void*>(kRemVecThunks[idx]),
+                                   reinterpret_cast<void**>(&g_remVecOrig[idx]))) {
+                g_remVecCount.store(idx + 1);
+                ++applied;
+                LogDebug(L"[UI][Hook+] " + item.tag);
+            }
+            continue;
+        }
+
+        int idx = g_dynCount.load();
+        if (idx >= kMaxDynHooks) continue;
+        g_dynRole[idx] = item.role;
+        if (Wh_SetFunctionHook(item.targetFn, reinterpret_cast<void*>(kDynThunks[idx]),
+                               reinterpret_cast<void**>(&g_dynOrig[idx]))) {
+            g_dynCount.store(idx + 1);
+            ++applied;
+            LogDebug(L"[UI][Hook+] " + item.tag);
+        }
+    }
+
+    if (applied > 0) {
+        if (Wh_ApplyHookOperations()) {
+            LogDebug(L"[UI] 新增 " + std::to_wstring(applied) + L" 个客户端 UI Hook 已生效");
+        }
+    }
+}
+
+bool TryQueueNowPlayingHooks() {
+    void* factory = GetAmpServicesFactory(L"AMP.Services.Player");
+    if (!factory) return false;
+
+    void* statics = nullptr;
+    HRESULT hr = reinterpret_cast<IUnknown*>(factory)->QueryInterface(IID_IPlayerStatics, &statics);
+    reinterpret_cast<IUnknown*>(factory)->Release();
+    if (FAILED(hr) || !statics) return false;
+
+    using GetObjFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
+    void* playerObj = nullptr;
+    hr = GetVtableMethod<GetObjFn>(statics, 6)(statics, &playerObj);
+    reinterpret_cast<IUnknown*>(statics)->Release();
+    if (FAILED(hr) || !playerObj) return false;
+
+    void* iplayer = nullptr;
+    hr = reinterpret_cast<IUnknown*>(playerObj)->QueryInterface(IID_IPlayer, &iplayer);
+    reinterpret_cast<IUnknown*>(playerObj)->Release();
+    if (FAILED(hr) || !iplayer) return false;
+
+    void* npObj = nullptr;
+    hr = GetVtableMethod<GetObjFn>(iplayer, 6)(iplayer, &npObj);
+    reinterpret_cast<IUnknown*>(iplayer)->Release();
+    if (FAILED(hr) || !npObj) return false;
+
+    void* inp = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(npObj)->QueryInterface(IID_INowPlayingItem, &inp)) && inp) {
+        QueueHook(GetVtableMethod<void*>(inp, 6), L"NowPlayingItem::Subtitle", HookKind::Getter, GetterRole::NowPlayingSubtitle);
+        QueueHook(GetVtableMethod<void*>(inp, 7), L"NowPlayingItem::Artist", HookKind::Getter, GetterRole::NowPlayingArtist);
+        QueueHook(GetVtableMethod<void*>(inp, 8), L"NowPlayingItem::Album", HookKind::Getter, GetterRole::NowPlayingAlbum);
+        QueueHook(GetVtableMethod<void*>(inp, 19), L"NowPlayingItem::Name", HookKind::Getter, GetterRole::NowPlayingTitle);
+        reinterpret_cast<IUnknown*>(inp)->Release();
+    }
+
+    void* ititled = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(npObj)->QueryInterface(IID_ITitledComponent, &ititled)) && ititled) {
+        QueueHook(GetVtableMethod<void*>(ititled, 6), L"NowPlayingItem::Title", HookKind::Getter, GetterRole::NowPlayingTitle);
+        reinterpret_cast<IUnknown*>(ititled)->Release();
+    }
+
+    void* inpc = nullptr;
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(npObj)->QueryInterface(IID_INotifyPropertyChanged, &inpc)) && inpc) {
+        QueueHook(GetVtableMethod<void*>(inpc, 6), L"NowPlayingItem::add_PropChanged", HookKind::AddPropChanged);
+        QueueHook(GetVtableMethod<void*>(inpc, 7), L"NowPlayingItem::remove_PropChanged", HookKind::RemovePropChanged);
+        reinterpret_cast<IUnknown*>(inpc)->Release();
+    }
+
+    reinterpret_cast<IUnknown*>(npObj)->Release();
+    return true;
+}
+
+std::atomic<HHOOK> g_bootstrapMsgHook{nullptr};
+
+struct FindMainWndCtx {
+    DWORD pid;
+    HWND bestHwnd;
+};
+
+BOOL CALLBACK EnumMainWndProc(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<FindMainWndCtx*>(lParam);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != ctx->pid) return TRUE;
+    if (!IsWindowVisible(hwnd)) return TRUE;
+
+    wchar_t cls[128] = {};
+    GetClassNameW(hwnd, cls, 128);
+    if (wcscmp(cls, L"WinUIDesktopWin32WindowClass") == 0) {
+        ctx->bestHwnd = hwnd;
+        return FALSE;
+    }
+    if (!ctx->bestHwnd) {
+        ctx->bestHwnd = hwnd;
+    }
+    return TRUE;
+}
+
+LRESULT CALLBACK UiBootstrapGetMsgProc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code >= 0 && !g_uiBootstrapped.load() && !g_unloading.load()) {
+        BootstrapMainWindowOnUiThread();
+    }
+    HHOOK h = g_bootstrapMsgHook.load();
+    return CallNextHookEx(h, code, wParam, lParam);
+}
+
+void TryTriggerUiThreadBootstrap() {
+    if (g_uiBootstrapped.load()) {
+        HHOOK oldHook = g_bootstrapMsgHook.exchange(nullptr);
+        if (oldHook) UnhookWindowsHookEx(oldHook);
+        return;
+    }
+    if (GetModuleHandleW(L"AMP.Utils.dll") == nullptr) return;
+
+    FindMainWndCtx ctx{GetCurrentProcessId(), nullptr};
+    EnumWindows(EnumMainWndProc, reinterpret_cast<LPARAM>(&ctx));
+    if (!ctx.bestHwnd) return;
+
+    DWORD uiTid = GetWindowThreadProcessId(ctx.bestHwnd, nullptr);
+    if (!uiTid) return;
+
+    if (!g_bootstrapMsgHook.load()) {
+        HHOOK hook = SetWindowsHookExW(WH_GETMESSAGE, UiBootstrapGetMsgProc, nullptr, uiTid);
+        if (hook) {
+            g_bootstrapMsgHook.store(hook);
+            PostMessageW(ctx.bestHwnd, WM_NULL, 0, 0);
+        }
+    } else {
+        PostMessageW(ctx.bestHwnd, WM_NULL, 0, 0);
+    }
+}
+
+void StartUiHookManager() {
+    // Start 3 bounded async resolver workers
+    for (int i = 0; i < 3; ++i) {
+        g_activeWorkers++;
+        std::thread([]() {
+            struct Guard { ~Guard() { g_activeWorkers--; } } guard;
+            ResolverWorkerLoop();
+        }).detach();
+    }
+
+    // Start hook discovery & flush coordinator thread
+    g_activeWorkers++;
+    std::thread([]() {
+        struct Guard { ~Guard() { g_activeWorkers--; } } guard;
+
+        bool roInit = g_winrt.RoInitialize ? SUCCEEDED(g_winrt.RoInitialize(1)) : false;
+        bool npQueued = false;
+        while (!g_unloading.load()) {
+            Sleep(400);
+            if (g_unloading.load()) break;
+            if (GetModuleHandleW(L"AMP.Services.dll") == nullptr) continue;
+
+            TryTriggerUiThreadBootstrap();
+            if (!npQueued) {
+                npQueued = TryQueueNowPlayingHooks();
+            }
+            FlushPendingHooks();
+        }
+        HHOOK oldHook = g_bootstrapMsgHook.exchange(nullptr);
+        if (oldHook) UnhookWindowsHookEx(oldHook);
+        if (roInit && g_winrt.RoUninitialize) g_winrt.RoUninitialize();
+    }).detach();
+}
+
+void ShutdownUiHooks() {
+    HHOOK oldHook = g_bootstrapMsgHook.exchange(nullptr);
+    if (oldHook) UnhookWindowsHookEx(oldHook);
+    g_jobCv.notify_all();
+    if (g_uiBridgeHwnd) {
+        DestroyWindow(g_uiBridgeHwnd);
+        g_uiBridgeHwnd = nullptr;
+    }
+    if (g_pceaFactory) {
+        reinterpret_cast<IUnknown*>(g_pceaFactory)->Release();
+        g_pceaFactory = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_inpcMutex);
+        for (auto& kv : g_inpcSubs) {
+            for (auto& sub : kv.second) {
+                if (sub.handler) reinterpret_cast<IUnknown*>(sub.handler)->Release();
+            }
+        }
+        g_inpcSubs.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_vecMutex);
+        for (auto& kv : g_vecSubs) {
+            for (auto& sub : kv.second) {
+                if (sub.handler) reinterpret_cast<IUnknown*>(sub.handler)->Release();
+            }
+        }
+        g_vecSubs.clear();
+    }
+}
+
+} // namespace InAppUi
+
 void LoadSettings() {
     ScopeConfig next;
+    next.enableInAppUiRewrite = Wh_GetIntSetting(L"enableInAppUiRewrite") != 0;
     next.allowJapanese = Wh_GetIntSetting(L"allowJapanese") != 0;
     next.allowEnglish = Wh_GetIntSetting(L"allowEnglish") != 0;
     next.allowKorean = Wh_GetIntSetting(L"allowKorean") != 0;
@@ -1993,7 +4275,6 @@ bool InstallSmtcHooksOnWorkerThread() {
         using GetSmtcFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
         void* smtc = nullptr;
         if (SUCCEEDED(GetVtableMethod<GetSmtcFn>(player2, 6)(player2, &smtc)) && smtc) {
-            // Hook ISMTControlsDisplayUpdater::Update (slot 17)
             using GetUpdaterFn = HRESULT(STDMETHODCALLTYPE*)(void*, void**);
             void* updater = nullptr;
             if (SUCCEEDED(GetVtableMethod<GetUpdaterFn>(smtc, 8)(smtc, &updater)) && updater) {
@@ -2006,7 +4287,6 @@ bool InstallSmtcHooksOnWorkerThread() {
                 reinterpret_cast<IUnknown*>(updater)->Release();
             }
 
-            // Optionally hook ISMTControls2::UpdateTimelineProperties (slot 12) to capture track duration
             void* smtc2 = nullptr;
             if (SUCCEEDED(reinterpret_cast<IUnknown*>(smtc)->QueryInterface(IID_ISystemMediaTransportControls2, &smtc2)) && smtc2) {
                 void* timelineFn = GetVtableMethod<void*>(smtc2, 12);
@@ -2043,14 +4323,11 @@ bool InstallSmtcHooksOnWorkerThread() {
 } // namespace
 
 BOOL Wh_ModInit() {
-    Wh_Log(L"[TitleScope] 初始化 Apple Music 原地区标题增强 Mod...");
+    Wh_Log(L"[TitleScope] 初始化 Apple Music 原地区标题增强 Mod v2.0.6 (UI + SMTC)...");
     g_unloading.store(false);
     g_cache.Load();
     LoadSettings();
 
-    // Never call RoInitialize / RoActivateInstance on AppleMusic.exe's startup main thread
-    // (doing so changes the main thread COM apartment to MTA and crashes WinUI 3 initialization).
-    // Defer COM activation + hook installation to a dedicated worker thread after startup settles.
     g_activeWorkers++;
     std::thread([]() {
         struct Guard {
@@ -2064,6 +4341,7 @@ BOOL Wh_ModInit() {
         if (g_unloading.load()) return;
 
         InstallSmtcHooksOnWorkerThread();
+        InAppUi::StartUiHookManager();
     }).detach();
 
     return TRUE;
@@ -2072,14 +4350,18 @@ BOOL Wh_ModInit() {
 void Wh_ModUninit() {
     g_unloading.store(true);
     ++g_trackGeneration;
-    for (int i = 0; i < 40 && g_activeWorkers.load() > 0; i++) {
+    InAppUi::g_jobCv.notify_all();
+    for (int i = 0; i < 50 && g_activeWorkers.load() > 0; i++) {
         Sleep(50);
     }
+    InAppUi::ShutdownUiHooks();
+    g_cache.FlushNegatives();
     Wh_Log(L"[TitleScope] Mod 已卸载");
 }
 
 void Wh_ModSettingsChanged() {
     LoadSettings();
+    g_cache.ClearNegative();
     std::lock_guard<std::mutex> lock(g_stateMutex);
     g_lastRawKey.clear();
     g_lastAppliedTitle.clear();
